@@ -7,13 +7,16 @@ import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { User } from '../entities/user.entity';
 import { UserCredentials } from '../entities/user-credentials.entity';
+import { SecurityAuditLog } from '../entities/security-audit-log.entity';
 import { JwtStrategy } from '../strategies/jwt.strategy';
 import { AppLoggerService } from '../common/logger/logger.service';
 import { SuperAdminBootstrapService } from './super-admin-bootstrap.service';
+import { ReferralsModule } from '../referrals/referrals.module';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([User, UserCredentials]),
+    TypeOrmModule.forFeature([User, UserCredentials, SecurityAuditLog]),
+    ReferralsModule,
     PassportModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],

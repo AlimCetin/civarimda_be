@@ -12,6 +12,9 @@ export enum ReportType {
   POST = 'post',
   COMMENT = 'comment',
   MESSAGE = 'message',
+  PLACE = 'place',
+  CAMPAIGN = 'campaign',
+  CONFESSION = 'confession',
 }
 
 export enum ReportReason {

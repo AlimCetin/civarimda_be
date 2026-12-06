@@ -1,12 +1,13 @@
-import { IsString, IsOptional, MaxLength } from 'class-validator';
+import { IsString, IsOptional, MaxLength, IsEnum } from 'class-validator';
+import { PostVisibility } from '../../entities/post.entity';
 
 export class CreatePostDto {
   @IsOptional()
-  @IsString({ message: 'Image must be a string (base64 or URL)' })
+  @IsString({ message: 'Image must be a valid URL' })
   image?: string;
 
   @IsOptional()
-  @IsString({ message: 'Video must be a string (base64 or URL)' })
+  @IsString({ message: 'Video must be a valid URL' })
   video?: string;
 
   @IsOptional()
@@ -15,9 +16,15 @@ export class CreatePostDto {
   caption?: string;
 
   @IsOptional()
-  isPrivate?: boolean;
+  isPrivate?: boolean | string;
 
   @IsOptional()
-  hiddenFromFollowers?: string[];
-}
+  @IsEnum(PostVisibility)
+  visibility?: PostVisibility;
 
+  @IsOptional()
+  allowedUsers?: string[] | string;
+
+  @IsOptional()
+  hiddenFromFollowers?: string[] | string;
+}

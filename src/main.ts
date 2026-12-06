@@ -64,37 +64,53 @@ async function bootstrap() {
   app.use(compression());
 
   // CORS Configuration
+  const isProd = configService.get<string>('NODE_ENV') === 'production';
   const defaultOrigins = [
     'http://localhost:3000',
     'http://localhost:19006',
     'http://localhost:8081',
     'http://10.0.2.2:3000',
     'https://civarimda.onrender.com',
+    'https://civarimda.com.tr',
+    'https://www.civarimda.com.tr',
+    'https://admin.civarimda.com.tr',
   ];
   const configuredOrigins = configService.get<string>('CORS_ORIGIN', '')
-    ? configService.get<string>('CORS_ORIGIN', '').split(',').map((o) => o.trim())
+    ? configService
+        .get<string>('CORS_ORIGIN', '')
+        .split(',')
+        .map((o) => o.trim())
+        .filter(Boolean)
     : [];
-  const allowedOrigins = [...defaultOrigins, ...configuredOrigins];
+  const hasWildcard = configuredOrigins.includes('*');
+  if (isProd && hasWildcard) {
+    logger.warn(
+      '⚠️ Production ortamında CORS_ORIGIN="*" güvenlik nedeniyle yok sayıldı. Yalnızca açıkça izin verilen alan adları kabul edilecek.',
+      'Bootstrap',
+    );
+  }
+  const allowedOrigins = Array.from(
+    new Set([...defaultOrigins, ...configuredOrigins.filter((o) => o !== '*')]),
+  );
 
   app.enableCors({
     origin: (origin, callback) => {
-      // 1. Mobil uygulamalar (React Native / Android / iOS) Origin header'ı göndermediğinde izin ver;
-      // ancak sandboxed iframe'lerden gelen 'null' origin'i credentials:true ile kabul etme.
+      // 1. Mobil uygulamalar (React Native / Android / iOS) Origin header'ı göndermediğinde izin ver
       if (!origin) {
         return callback(null, true);
       }
 
-      // 2. Localhost ve 127.0.0.1 üzerindeki tüm geliştirme portları (Admin paneli vb.):
-      if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+      // 2. Yalnızca development ortamında localhost/127.0.0.1 tüm portlarına izin ver
+      if (!isProd && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
         return callback(null, true);
       }
 
-      // 3. İzinli web alan adları (Development ve Production web siteleri):
-      if (allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+      // 3. Yalnızca açıkça izinli web alan adlarına izin ver (production'da '*' asla yansıtılmaz)
+      if ((!isProd && hasWildcard) || allowedOrigins.includes(origin)) {
         return callback(null, true);
       }
 
-      // 4. Yabancı web sitelerinden gelen tarayıcı isteklerini standart olarak reddet
+      // 4. Yabancı web sitelerinden gelen tarayıcı isteklerini reddet
       return callback(null, false);
     },
     credentials: true,
@@ -123,7 +139,6 @@ async function bootstrap() {
   );
 
   // Swagger Canlı API Dokümantasyonu (/api/docs) - Production ortamında varsayılan olarak kapalı
-  const isProd = configService.get<string>('NODE_ENV') === 'production';
   const enableSwagger = configService.get<string>('ENABLE_SWAGGER') === 'true';
   if (!isProd || enableSwagger) {
     const swaggerConfig = new DocumentBuilder()
@@ -136,9 +151,15 @@ async function bootstrap() {
     SwaggerModule.setup('api/docs', app, swaggerDocument);
   }
 
-  // Tek Giriş Kapısı: Tüm API rotaları istisnasız /api öneki altındadır (/api/health)
+  // Tek Giriş Kapısı: API rotaları /api öneki altındadır; QR yönlendirme ve Deep Link doğrulama uçları kök domainden sunulur
   app.setGlobalPrefix('api', {
-    exclude: ['/'],
+    exclude: [
+      '/',
+      'r/:code',
+      'r/:code/poster',
+      '.well-known/assetlinks.json',
+      '.well-known/apple-app-site-association',
+    ],
   });
 
   const port = configService.get<number>('PORT', 3000);

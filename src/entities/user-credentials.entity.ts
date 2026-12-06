@@ -29,6 +29,24 @@ export class UserCredentials {
   @Column({ type: 'varchar', length: 500, nullable: true, default: null, select: false })
   refreshToken: string | null;
 
+  @Column({ type: 'int', default: 0 })
+  failedLoginAttempts: number;
+
+  @Column({ type: 'timestamp with time zone', nullable: true, default: null })
+  lockedUntil: Date | null;
+
+  @Column({ type: 'timestamp with time zone', nullable: true, default: null })
+  lastFailedLoginAt: Date | null;
+
+  @Column({ type: 'timestamp with time zone', nullable: true, default: null })
+  lastLoginAt: Date | null;
+
+  @Column({ type: 'varchar', length: 100, nullable: true, default: null })
+  lastLoginIp: string | null;
+
+  @Column({ type: 'int', default: 1 })
+  tokenVersion: number;
+
   @CreateDateColumn({ type: 'timestamp with time zone' })
   createdAt: Date;
 

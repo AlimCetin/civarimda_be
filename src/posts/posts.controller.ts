@@ -1,18 +1,61 @@
-import { Controller, Get, Post, Put, Delete, Param, Body, Query, UseGuards, BadRequestException, ParseIntPipe, DefaultValuePipe, UseInterceptors, UploadedFile } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Post,
+  Put,
+  Delete,
+  Param,
+  Body,
+  Query,
+  UseGuards,
+  BadRequestException,
+  ParseIntPipe,
+  DefaultValuePipe,
+  UseInterceptors,
+  UploadedFile,
+} from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { PostsService } from './posts.service';
 import { JwtAuthGuard } from '../guards/jwt.guard';
 import { NotBlockedGuard } from '../common/guards/not-blocked.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { User } from '../entities/user.entity';
+import { PostVisibility } from '../entities/post.entity';
 import { CreatePostDto } from './dto/create-post.dto';
 import { AddCommentDto } from './dto/add-comment.dto';
 import { UpdateVisibilityDto } from './dto/update-visibility.dto';
 import { isValidId } from '../common/utils/id.util';
 import { multerConfig } from '../config/multer.config';
 import { verifyFileMagicBytes } from '../common/utils/file-signature.util';
+import {
+  extractMp4DurationSeconds,
+  MAX_SHORT_VIDEO_SECONDS,
+} from '../common/utils/video-metadata.util';
 import { StorageService } from '../common/storage/storage.service';
 import * as fs from 'fs';
+
+function parseStringArrayInput(input?: string[] | string): string[] {
+  if (!input) return [];
+  if (Array.isArray(input)) {
+    return input.map((v) => String(v).trim()).filter(Boolean);
+  }
+  const trimmed = String(input).trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.map((v) => String(v).trim()).filter(Boolean);
+      }
+    } catch {
+      // JSON değilse virgülle ayırmaya düş
+    }
+  }
+  return trimmed
+    .split(',')
+    .map((v) => v.trim())
+    .filter(Boolean);
+}
 
 @Controller('posts')
 @UseGuards(JwtAuthGuard)
@@ -20,21 +63,39 @@ export class PostsController {
   constructor(
     private postsService: PostsService,
     private readonly storageService: StorageService,
-  ) { }
+  ) {}
 
-  @Post('upload-media')
-  @UseInterceptors(FileInterceptor('file', multerConfig))
-  async uploadMedia(@UploadedFile() file: Express.Multer.File) {
-    if (!file) {
-      throw new BadRequestException('File is not provided or invalid type');
-    }
+  private validateUploadedMediaFile(file: Express.Multer.File) {
     if (!verifyFileMagicBytes(file.path, file.mimetype)) {
       fs.unlink(file.path, () => {});
       throw new BadRequestException('Dosya içeriği bildirilen dosya türüyle uyuşmuyor.');
     }
 
+    if (file.mimetype.startsWith('video/')) {
+      const durationSec = extractMp4DurationSeconds(file.path);
+      if (durationSec !== null && durationSec > MAX_SHORT_VIDEO_SECONDS) {
+        fs.unlink(file.path, () => {});
+        throw new BadRequestException(
+          `Kısa videolar en fazla 30 saniye olabilir (yüklenen video: ${Math.ceil(durationSec)} sn).`,
+        );
+      }
+    }
+  }
+
+  @Post('upload-media')
+  @UseInterceptors(FileInterceptor('file', multerConfig))
+  async uploadMedia(@UploadedFile() file: Express.Multer.File) {
+    if (!file) {
+      throw new BadRequestException('Dosya sağlanmadı veya geçersiz dosya türü.');
+    }
+    this.validateUploadedMediaFile(file);
+
     const stored = await this.storageService.uploadMulterFile(file);
-    return { url: stored.url, provider: stored.provider };
+    return {
+      url: stored.url,
+      provider: stored.provider,
+      mediaType: file.mimetype.startsWith('video/') ? 'video' : 'image',
+    };
   }
 
   @Post()
@@ -42,27 +103,41 @@ export class PostsController {
   async create(
     @UploadedFile() file: Express.Multer.File,
     @Body() body: CreatePostDto,
-    @CurrentUser() user: User
+    @CurrentUser() user: User,
   ) {
-    let videoUrl = (body as any).video;
+    let imageUrl = body.image;
+    let videoUrl = body.video;
 
-    // Eğer dosya yüklendiyse, magic-byte doğrula ve aktif depolama sağlayıcısına (local/R2) aktar
-    if (file) {
-      if (!verifyFileMagicBytes(file.path, file.mimetype)) {
-        fs.unlink(file.path, () => {});
-        throw new BadRequestException('Dosya içeriği bildirilen dosya türüyle uyuşmuyor.');
-      }
-      const stored = await this.storageService.uploadMulterFile(file);
-      videoUrl = stored.url;
+    // Inline base64 görseller DB varchar(500) sınırını taşır; istemci /posts/upload-media veya multipart kullanmalıdır
+    if (imageUrl && imageUrl.startsWith('data:')) {
+      throw new BadRequestException(
+        'Görseller base64 olarak gönderilemez. Lütfen önce /posts/upload-media veya multipart yükleme kullanın.',
+      );
     }
+
+    if (file) {
+      this.validateUploadedMediaFile(file);
+      const stored = await this.storageService.uploadMulterFile(file);
+      if (file.mimetype.startsWith('image/')) {
+        imageUrl = stored.url;
+      } else {
+        videoUrl = stored.url;
+      }
+    }
+
+    const isPrivate = body.isPrivate === true || body.isPrivate === 'true';
+    const hiddenFromFollowers = parseStringArrayInput(body.hiddenFromFollowers);
+    const allowedUsers = parseStringArrayInput(body.allowedUsers);
 
     return this.postsService.create(
       user.id,
-      body.image,
+      imageUrl,
       body.caption || '',
-      (body.isPrivate as any) === 'true' || body.isPrivate === true || false, // FormData string olarak gelebilir
-      body.hiddenFromFollowers || [], // TODO: JSON parse gerekebilir string gelirse
-      videoUrl
+      isPrivate,
+      hiddenFromFollowers,
+      videoUrl,
+      body.visibility as PostVisibility | undefined,
+      allowedUsers,
     );
   }
 
@@ -84,8 +159,9 @@ export class PostsController {
     @CurrentUser() user: User,
     @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number,
     @Query('limit', new DefaultValuePipe(20), ParseIntPipe) limit: number,
+    @Query('city') city?: string,
   ) {
-    return this.postsService.getFeed(user.id, page, limit);
+    return this.postsService.getFeed(user.id, page, limit, city);
   }
 
   @Get('user/:userId')
@@ -96,7 +172,6 @@ export class PostsController {
     @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number,
     @Query('limit', new DefaultValuePipe(20), ParseIntPipe) limit: number,
   ) {
-    // Handle special values for current user
     if (userId === 'current-user-id' || userId === 'me') {
       return this.postsService.getUserPosts(user.id, user.id, page, limit);
     }
@@ -121,14 +196,19 @@ export class PostsController {
   @Get(':postId/comments')
   async getComments(
     @Param('postId') postId: string,
+    @CurrentUser() user: User,
     @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number,
     @Query('limit', new DefaultValuePipe(20), ParseIntPipe) limit: number,
   ) {
-    return this.postsService.getComments(postId, page, limit);
+    return this.postsService.getComments(postId, user.id, page, limit);
   }
 
   @Post(':postId/comments')
-  async addComment(@Param('postId') postId: string, @Body() body: AddCommentDto, @CurrentUser() user: User) {
+  async addComment(
+    @Param('postId') postId: string,
+    @Body() body: AddCommentDto,
+    @CurrentUser() user: User,
+  ) {
     return this.postsService.addComment(postId, user.id, body.text);
   }
 
@@ -157,10 +237,7 @@ export class PostsController {
   }
 
   @Get(':postId')
-  async getPost(
-    @Param('postId') postId: string,
-    @CurrentUser() user: User,
-  ) {
+  async getPost(@Param('postId') postId: string, @CurrentUser() user: User) {
     if (!isValidId(postId)) {
       throw new BadRequestException('Invalid post ID format');
     }

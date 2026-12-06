@@ -13,7 +13,6 @@ import {
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../guards/jwt.guard';
 import { AdminGuard } from '../common/guards/admin.guard';
-import { ModeratorGuard } from '../common/guards/moderator.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { User } from '../entities/user.entity';
 import { AdsService } from './ads.service';
@@ -25,11 +24,32 @@ import {
   PurchaseAdPackageDto,
 } from './dto/business-ad.dto';
 import { CreateAdPackageDto, UpdateAdPackageDto } from './dto/ad-package.dto';
+import { UpdateFreeAdPolicyDto } from './dto/free-ad-policy.dto';
 import { AdStatus } from '../entities/ad.entity';
 
 @Controller('ads')
 export class AdsController {
   constructor(private adsService: AdsService) {}
+
+  /**
+   * Ücretsiz işletme reklamı DB politikasını döner (süre, görüntülenme limiti, işletme başı hak).
+   */
+  @Get('free-tier-policy')
+  getFreeTierPolicy() {
+    return this.adsService.getFreeAdPolicy();
+  }
+
+  /**
+   * Admin panelinden ücretsiz işletme reklamı DB politikasını günceller.
+   */
+  @Put('free-tier-policy')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async updateFreeTierPolicy(
+    @Body() dto: UpdateFreeAdPolicyDto,
+    @CurrentUser() admin: User,
+  ) {
+    return this.adsService.updateFreeAdPolicy(dto, admin.id);
+  }
 
   @Post()
   @UseGuards(JwtAuthGuard, AdminGuard)
@@ -100,14 +120,18 @@ export class AdsController {
     return this.adsService.createFreeBusinessAd(user.id, dto);
   }
 
+  /**
+   * Güvenlik: Ödemesiz kredi tanımlama baypası kapatıldı; bu uç yalnızca Admin manuel kredi tanımlaması içindir.
+   * İşletmeler gerçek ödeme için `/payments/packages/:packageId/checkout` ucunu kullanır.
+   */
   @Post('packages/:packageId/purchase')
-  @UseGuards(JwtAuthGuard)
-  async purchasePackage(
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async grantPackageCreditAdmin(
     @Param('packageId') packageId: string,
     @Body() dto: PurchaseAdPackageDto,
-    @CurrentUser() user: User,
+    @CurrentUser() admin: User,
   ) {
-    return this.adsService.purchasePackage(user.id, packageId, dto);
+    return this.adsService.grantPackageCreditAdmin(admin.id, packageId, dto);
   }
 
   @Post('business/paid')
@@ -155,9 +179,8 @@ export class AdsController {
 
   @Post(':id/impression')
   @UseGuards(JwtAuthGuard)
-  async recordImpression(@Param('id') id: string) {
-    await this.adsService.recordImpression(id);
-    return { success: true };
+  async recordImpression(@Param('id') id: string, @CurrentUser() user: User) {
+    return this.adsService.recordImpression(id, user.id);
   }
 
   @Post(':id/click')
@@ -174,4 +197,3 @@ export class AdsController {
     return { success: true };
   }
 }
-

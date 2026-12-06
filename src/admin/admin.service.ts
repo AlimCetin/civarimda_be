@@ -3,22 +3,31 @@ import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, In, IsNull, MoreThan, LessThanOrEqual } from 'typeorm';
+import { Repository, In, IsNull, MoreThan } from 'typeorm';
 import { User } from '../entities/user.entity';
+import { UserCredentials } from '../entities/user-credentials.entity';
 import { ActivityLog, ActivityType } from '../entities/activity-log.entity';
+import { SecurityAuditLog, SecurityEventType } from '../entities/security-audit-log.entity';
 import { Post } from '../entities/post.entity';
 import { BanUserDto } from './dto/ban-user.dto';
 import { ChangeRoleDto } from './dto/change-role.dto';
 import { isValidId } from '../common/utils/id.util';
+import { RedisService } from '../common/redis/redis.service';
+import { StorageService } from '../common/storage/storage.service';
 
 @Injectable()
 export class AdminService {
   constructor(
     @InjectRepository(User) private userRepository: Repository<User>,
+    @InjectRepository(UserCredentials) private credentialsRepository: Repository<UserCredentials>,
     @InjectRepository(ActivityLog) private activityLogRepository: Repository<ActivityLog>,
+    @InjectRepository(SecurityAuditLog) private securityLogRepository: Repository<SecurityAuditLog>,
     @InjectRepository(Post) private postRepository: Repository<Post>,
+    private readonly redisService: RedisService,
+    @Optional() private readonly storageService?: StorageService,
   ) {}
 
   async getDashboardStatistics() {
@@ -97,22 +106,48 @@ export class AdminService {
       .take(maxLimit)
       .getManyAndCount();
 
+    const userIds = users.map((u) => u.id);
+    const credMap = new Map<string, UserCredentials>();
+    if (userIds.length > 0) {
+      const creds = await this.credentialsRepository.find({
+        where: { userId: In(userIds) },
+      });
+      creds.forEach((c) => credMap.set(c.userId, c));
+    }
+
+    const now = new Date();
     return {
-      users: users.map((user) => ({
-        id: user.id,
-        _id: user.id,
-        fullName: user.fullName,
-        avatar: user.avatar,
-        bio: user.bio,
-        role: user.role || 'user',
-        warningCount: user.warningCount || 0,
-        bannedUntil: user.bannedUntil || null,
-        isPermanentlyBanned: user.isPermanentlyBanned || false,
-        followerCount: user.followers?.length || 0,
-        followingCount: user.following?.length || 0,
-        isVerified: user.isVerified || false,
-        createdAt: user.createdAt,
-      })),
+      users: users.map((user) => {
+        const cred = credMap.get(user.id);
+        const isLocked = Boolean(cred?.lockedUntil && new Date(cred.lockedUntil) > now);
+        return {
+          id: user.id,
+          _id: user.id,
+          email: cred?.email || null,
+          fullName: user.fullName,
+          avatar: user.avatar,
+          bio: user.bio,
+          role: user.role || 'user',
+          warningCount: user.warningCount || 0,
+          bannedUntil: user.bannedUntil || null,
+          isPermanentlyBanned: user.isPermanentlyBanned || false,
+          failedLoginAttempts: cred?.failedLoginAttempts || 0,
+          lockedUntil: cred?.lockedUntil || null,
+          isLocked,
+          lastLoginAt: cred?.lastLoginAt || null,
+          isBusiness: user.isBusiness || false,
+          businessName: user.businessName || null,
+          businessCategory: user.businessCategory || null,
+          businessPhone: user.businessPhone || null,
+          businessCity: user.businessCity || null,
+          businessVerified: user.businessVerified || false,
+          followerCount: user.followers?.length || 0,
+          followingCount: user.following?.length || 0,
+          isVerified: user.isVerified || false,
+          createdAt: user.createdAt,
+        };
+      }),
+      total,
       pagination: {
         page,
         limit: maxLimit,
@@ -138,6 +173,10 @@ export class AdminService {
       where: { userId, deletedAt: IsNull() },
     });
 
+    const cred = await this.credentialsRepository.findOne({ where: { userId } });
+    const now = new Date();
+    const isLocked = Boolean(cred?.lockedUntil && new Date(cred.lockedUntil) > now);
+
     const activityLogs = await this.activityLogRepository.find({
       where: { targetUserId: userId },
       order: { createdAt: 'DESC' },
@@ -157,6 +196,7 @@ export class AdminService {
     return {
       id: user.id,
       _id: user.id,
+      email: cred?.email || null,
       fullName: user.fullName,
       avatar: user.avatar,
       bio: user.bio,
@@ -164,6 +204,17 @@ export class AdminService {
       warningCount: user.warningCount || 0,
       bannedUntil: user.bannedUntil || null,
       isPermanentlyBanned: user.isPermanentlyBanned || false,
+      failedLoginAttempts: cred?.failedLoginAttempts || 0,
+      lockedUntil: cred?.lockedUntil || null,
+      isLocked,
+      lastLoginAt: cred?.lastLoginAt || null,
+      isBusiness: user.isBusiness || false,
+      businessName: user.businessName || null,
+      businessCategory: user.businessCategory || null,
+      businessPhone: user.businessPhone || null,
+      businessCity: user.businessCity || null,
+      businessAddress: user.businessAddress || null,
+      businessVerified: user.businessVerified || false,
       followerCount: user.followers?.length || 0,
       followingCount: user.following?.length || 0,
       postCount,
@@ -229,6 +280,18 @@ export class AdminService {
 
     await this.userRepository.save(targetUser);
 
+    // Banlanan kullanıcının tüm aktif oturumlarını anında iptal et
+    const cred = await this.credentialsRepository.findOne({ where: { userId: targetUserId } });
+    const nextVersion = (cred?.tokenVersion || 1) + 1;
+    await Promise.all([
+      this.redisService.del(`refresh_token:${targetUserId}`),
+      this.redisService.set(`auth:tv:${targetUserId}`, String(nextVersion), 7 * 24 * 60 * 60),
+      this.credentialsRepository.update(
+        { userId: targetUserId },
+        { refreshToken: null, tokenVersion: nextVersion },
+      ),
+    ]);
+
     const log = this.activityLogRepository.create({
       adminId,
       activityType: ActivityType.USER_BANNED,
@@ -261,6 +324,18 @@ export class AdminService {
     targetUser.bannedUntil = null;
     await this.userRepository.save(targetUser);
 
+    // Banlanan kullanıcının tüm aktif oturumlarını anında iptal et
+    const cred = await this.credentialsRepository.findOne({ where: { userId: targetUserId } });
+    const nextVersion = (cred?.tokenVersion || 1) + 1;
+    await Promise.all([
+      this.redisService.del(`refresh_token:${targetUserId}`),
+      this.redisService.set(`auth:tv:${targetUserId}`, String(nextVersion), 7 * 24 * 60 * 60),
+      this.credentialsRepository.update(
+        { userId: targetUserId },
+        { refreshToken: null, tokenVersion: nextVersion },
+      ),
+    ]);
+
     const log = this.activityLogRepository.create({
       adminId,
       activityType: ActivityType.USER_UNBANNED,
@@ -270,6 +345,47 @@ export class AdminService {
     await this.activityLogRepository.save(log);
 
     return targetUser;
+  }
+
+  async unlockUser(targetUserId: string, adminId: string) {
+    if (!isValidId(targetUserId)) {
+      throw new BadRequestException('Invalid user ID format');
+    }
+
+    const cred = await this.credentialsRepository.findOne({ where: { userId: targetUserId } });
+    if (!cred) {
+      throw new NotFoundException('User credentials not found');
+    }
+
+    await Promise.all([
+      this.credentialsRepository.update(
+        { id: cred.id },
+        { failedLoginAttempts: 0, lockedUntil: null },
+      ),
+      this.redisService.del(`auth:acct_lock:${cred.email.toLowerCase().trim()}`),
+    ]);
+
+    await Promise.all([
+      this.activityLogRepository.save(
+        this.activityLogRepository.create({
+          adminId,
+          activityType: ActivityType.USER_UNLOCKED,
+          targetUserId,
+          description: 'Kullanıcının hatalı giriş kilidi admin tarafından kaldırıldı',
+        }),
+      ),
+      this.securityLogRepository.save(
+        this.securityLogRepository.create({
+          eventType: SecurityEventType.ACCOUNT_UNLOCKED,
+          userId: targetUserId,
+          email: cred.email,
+          reason: `Admin (${adminId}) tarafından kilit açıldı`,
+          metadata: { adminId },
+        }),
+      ),
+    ]);
+
+    return { success: true, message: 'Hesap kilidi kaldırıldı.' };
   }
 
   async warnUser(targetUserId: string, adminId: string, reason?: string) {
@@ -286,6 +402,18 @@ export class AdminService {
 
     targetUser.warningCount = (targetUser.warningCount || 0) + 1;
     await this.userRepository.save(targetUser);
+
+    // Banlanan kullanıcının tüm aktif oturumlarını anında iptal et
+    const cred = await this.credentialsRepository.findOne({ where: { userId: targetUserId } });
+    const nextVersion = (cred?.tokenVersion || 1) + 1;
+    await Promise.all([
+      this.redisService.del(`refresh_token:${targetUserId}`),
+      this.redisService.set(`auth:tv:${targetUserId}`, String(nextVersion), 7 * 24 * 60 * 60),
+      this.credentialsRepository.update(
+        { userId: targetUserId },
+        { refreshToken: null, tokenVersion: nextVersion },
+      ),
+    ]);
 
     const log = this.activityLogRepository.create({
       adminId,
@@ -339,6 +467,18 @@ export class AdminService {
     targetUser.role = changeRoleDto.role;
     await this.userRepository.save(targetUser);
 
+    // Banlanan kullanıcının tüm aktif oturumlarını anında iptal et
+    const cred = await this.credentialsRepository.findOne({ where: { userId: targetUserId } });
+    const nextVersion = (cred?.tokenVersion || 1) + 1;
+    await Promise.all([
+      this.redisService.del(`refresh_token:${targetUserId}`),
+      this.redisService.set(`auth:tv:${targetUserId}`, String(nextVersion), 7 * 24 * 60 * 60),
+      this.credentialsRepository.update(
+        { userId: targetUserId },
+        { refreshToken: null, tokenVersion: nextVersion },
+      ),
+    ]);
+
     const log = this.activityLogRepository.create({
       adminId,
       activityType: ActivityType.ROLE_CHANGED,
@@ -369,6 +509,13 @@ export class AdminService {
     post.deletedAt = new Date();
     await this.postRepository.save(post);
 
+    if (this.storageService) {
+      await Promise.all([
+        this.storageService.deleteStoredMediaByUrl(post.image).catch(() => {}),
+        this.storageService.deleteStoredMediaByUrl(post.video).catch(() => {}),
+      ]);
+    }
+
     const log = this.activityLogRepository.create({
       adminId,
       activityType: ActivityType.POST_DELETED,
@@ -394,7 +541,23 @@ export class AdminService {
     const query = this.activityLogRepository.createQueryBuilder('log');
 
     if (adminId) query.andWhere('log.adminId = :adminId', { adminId });
-    if (activityType) query.andWhere('log.activityType = :activityType', { activityType });
+    if (activityType) {
+      const normalizedType = String(activityType).toLowerCase().trim();
+      const aliasMap: Record<string, string> = {
+        ban_user: ActivityType.USER_BANNED,
+        unban_user: ActivityType.USER_UNBANNED,
+        warn_user: ActivityType.USER_WARNED,
+        unlock_user: ActivityType.USER_UNLOCKED,
+        change_role: ActivityType.ROLE_CHANGED,
+        delete_post: ActivityType.POST_DELETED,
+        resolve_report: ActivityType.REPORT_RESOLVED,
+        create_ad: ActivityType.AD_CREATED,
+        update_ad: ActivityType.AD_UPDATED,
+        delete_ad: ActivityType.AD_DELETED,
+      };
+      const resolvedType = aliasMap[normalizedType] || normalizedType;
+      query.andWhere('log.activityType = :activityType', { activityType: resolvedType });
+    }
 
     const [logs, total] = await query
       .orderBy('log.createdAt', 'DESC')
@@ -454,6 +617,74 @@ export class AdminService {
           createdAt: log.createdAt,
         };
       }),
+      total,
+      pagination: {
+        page,
+        limit: maxLimit,
+        total,
+        hasMore: skip + logs.length < total,
+      },
+    };
+  }
+
+  async getSecurityLogs(
+    page: number = 1,
+    limit: number = 30,
+    eventType?: SecurityEventType,
+    email?: string,
+    ipAddress?: string,
+  ) {
+    const skip = (page - 1) * limit;
+    const maxLimit = Math.min(limit, 100);
+
+    const query = this.securityLogRepository.createQueryBuilder('s');
+    if (eventType) {
+      query.andWhere('s.eventType = :eventType', { eventType });
+    }
+    if (email) {
+      query.andWhere('s.email ILIKE :email', { email: `%${email.trim()}%` });
+    }
+    if (ipAddress) {
+      query.andWhere('s.ipAddress ILIKE :ip', { ip: `%${ipAddress.trim()}%` });
+    }
+
+    const [logs, total] = await query
+      .orderBy('s.createdAt', 'DESC')
+      .skip(skip)
+      .take(maxLimit)
+      .getManyAndCount();
+
+    const last24h = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const now = new Date();
+
+    const [failedLast24h, lockoutsLast24h, activeLockedAccounts] = await Promise.all([
+      this.securityLogRepository.count({
+        where: {
+          eventType: SecurityEventType.LOGIN_FAILED,
+          createdAt: MoreThan(last24h),
+        },
+      }),
+      this.securityLogRepository.count({
+        where: {
+          eventType: SecurityEventType.ACCOUNT_LOCKED,
+          createdAt: MoreThan(last24h),
+        },
+      }),
+      this.credentialsRepository.count({
+        where: {
+          lockedUntil: MoreThan(now),
+        },
+      }),
+    ]);
+
+    return {
+      logs,
+      total,
+      summary: {
+        failedLast24h,
+        lockoutsLast24h,
+        activeLockedAccounts,
+      },
       pagination: {
         page,
         limit: maxLimit,

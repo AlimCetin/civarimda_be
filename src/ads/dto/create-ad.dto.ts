@@ -1,5 +1,5 @@
 import { IsString, IsEnum, IsOptional, IsUrl, IsDateString, IsNumber, Min, MaxLength } from 'class-validator';
-import { AdType, AdStatus } from '../../entities/ad.entity';
+import { AdType, AdStatus, AdScope } from '../../entities/ad.entity';
 
 export class CreateAdDto {
   @IsString()
@@ -19,6 +19,15 @@ export class CreateAdDto {
   @IsString()
   @MaxLength(500, { message: 'Description must be at most 500 characters' })
   description?: string;
+
+  @IsOptional()
+  @IsEnum(AdScope)
+  scope?: AdScope;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  city?: string | null;
 
   @IsDateString()
   startDate: string;

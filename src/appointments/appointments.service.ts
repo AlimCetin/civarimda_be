@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, In, IsNull, Repository } from 'typeorm';
@@ -12,6 +13,7 @@ import { BusinessSchedule } from '../entities/business-schedule.entity';
 import { Notification } from '../entities/notification.entity';
 import { SalonServiceItem } from '../entities/salon-service.entity';
 import { User } from '../entities/user.entity';
+import { RedisService } from '../common/redis/redis.service';
 import {
   CreateAppointmentDto,
   CreateSalonServiceDto,
@@ -31,6 +33,29 @@ function minutesToTime(totalMinutes: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
+/**
+ * Sunucu hangi zaman diliminde çalışırsa çalışsın (UTC/Render) Türkiye (Europe/Istanbul) tarih ve saatini döndürür.
+ */
+function getIstanbulNow(): { dateStr: string; minutesOfDay: number } {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Istanbul',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date());
+
+  const get = (type: string) => parts.find((p) => p.type === type)?.value || '00';
+  const hour = Number(get('hour')) % 24;
+  const minute = Number(get('minute'));
+  return {
+    dateStr: `${get('year')}-${get('month')}-${get('day')}`,
+    minutesOfDay: hour * 60 + minute,
+  };
+}
+
 @Injectable()
 export class AppointmentsService {
   constructor(
@@ -45,6 +70,7 @@ export class AppointmentsService {
     @InjectRepository(Notification)
     private readonly notificationRepo: Repository<Notification>,
     private readonly dataSource: DataSource,
+    @Optional() private readonly redisService?: RedisService,
   ) {}
 
   private async assertBusinessOwner(userId: string): Promise<User> {
@@ -181,8 +207,20 @@ export class AppointmentsService {
   async upsertSchedule(userId: string, dto: UpsertScheduleDto) {
     await this.assertBusinessOwner(userId);
     for (const day of dto.days) {
-      if (day.isOpen && timeToMinutes(day.closeTime) <= timeToMinutes(day.openTime)) {
+      const openMin = timeToMinutes(day.openTime);
+      const closeMin = timeToMinutes(day.closeTime);
+      if (day.isOpen && closeMin <= openMin) {
         throw new BadRequestException('Kapanış saati açılış saatinden sonra olmalıdır.');
+      }
+      if (day.isOpen && (day.breakStart || day.breakEnd)) {
+        if (!day.breakStart || !day.breakEnd) {
+          throw new BadRequestException('Mola başlangıç ve bitiş saati birlikte girilmelidir.');
+        }
+        const bStart = timeToMinutes(day.breakStart);
+        const bEnd = timeToMinutes(day.breakEnd);
+        if (bEnd <= bStart || bStart <= openMin || bEnd >= closeMin) {
+          throw new BadRequestException('Mola aralığı açılış ve kapanış saatleri içinde geçerli olmalıdır.');
+        }
       }
       const existing = await this.scheduleRepo.findOne({
         where: { businessUserId: userId, dayOfWeek: day.dayOfWeek },
@@ -254,9 +292,7 @@ export class AppointmentsService {
       },
     });
 
-    const now = new Date();
-    const todayStr = now.toISOString().slice(0, 10);
-    const currentNowMin = now.getHours() * 60 + now.getMinutes();
+    const { dateStr: todayStr, minutesOfDay: currentNowMin } = getIstanbulNow();
 
     const slots: string[] = [];
     for (let start = openMin; start + duration <= closeMin; start += step) {
@@ -305,7 +341,7 @@ export class AppointmentsService {
       throw new NotFoundException('Seçilen hizmet bulunamadı veya aktif değil.');
     }
 
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const { dateStr: todayStr } = getIstanbulNow();
     if (dto.appointmentDate < todayStr) {
       throw new BadRequestException('Geçmiş bir tarihe randevu alınamaz.');
     }
@@ -370,6 +406,10 @@ export class AppointmentsService {
           type: 'appointment',
         }),
       );
+
+      if (this.redisService) {
+        await this.redisService.del(`notification:unread:${dto.businessUserId}`).catch(() => {});
+      }
 
       return saved;
     });
@@ -479,7 +519,7 @@ export class AppointmentsService {
 
     const saved = await this.appointmentRepo.save(appt);
 
-    // Karşı tarafa bildirim oluştur
+    // Karşı tarafa bildirim oluştur ve Redis okunmamış sayacını tazele
     const targetUserId = isCustomer ? appt.businessUserId : appt.customerId;
     await this.notificationRepo.save(
       this.notificationRepo.create({
@@ -488,6 +528,9 @@ export class AppointmentsService {
         type: 'appointment',
       }),
     );
+    if (this.redisService) {
+      await this.redisService.del(`notification:unread:${targetUserId}`).catch(() => {});
+    }
 
     return saved;
   }

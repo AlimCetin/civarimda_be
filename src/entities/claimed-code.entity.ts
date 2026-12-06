@@ -23,6 +23,15 @@ export class ClaimedCode {
   @Column({ type: 'varchar', length: 64, unique: true })
   code: string;
 
+  @Column({ type: 'boolean', default: false })
+  isRedeemed: boolean;
+
+  @Column({ type: 'timestamp with time zone', nullable: true, default: null })
+  redeemedAt: Date | null;
+
+  @Column({ type: 'varchar', length: 64, nullable: true, default: null })
+  redeemedBy: string | null;
+
   @CreateDateColumn({ type: 'timestamp with time zone' })
   createdAt: Date;
 }

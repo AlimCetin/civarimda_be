@@ -59,6 +59,18 @@ export class Place {
   @Column({ type: 'varchar', length: 50, default: 'Ücretsiz' })
   entryFee: string;
 
+  @Column({ type: 'varchar', length: 20, default: 'free' })
+  priceLevel: 'free' | 'budget' | 'moderate' | 'expensive';
+
+  @Column({ type: 'boolean', default: false })
+  isHiddenGem: boolean;
+
+  @Column({ type: 'decimal', precision: 3, scale: 2, default: 0 })
+  averageRating: number;
+
+  @Column({ type: 'int', default: 0 })
+  ratingCount: number;
+
   @Column({ type: 'text', array: true, default: '{}' })
   likes: string[];
 
@@ -88,6 +100,10 @@ export class Place {
       images: this.images || [],
       latitude: this.latitude !== null && this.latitude !== undefined ? Number(this.latitude) : null,
       longitude: this.longitude !== null && this.longitude !== undefined ? Number(this.longitude) : null,
+      averageRating: Number(this.averageRating || 0),
+      ratingCount: Number(this.ratingCount || 0),
+      isHiddenGem: Boolean(this.isHiddenGem),
+      priceLevel: this.priceLevel || 'free',
       distance: distance !== undefined ? distance : null,
     };
   }

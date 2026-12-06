@@ -20,10 +20,20 @@ import {
   PurchaseAdPackageDto,
 } from './dto/business-ad.dto';
 import { CreateAdPackageDto, UpdateAdPackageDto } from './dto/ad-package.dto';
+import { UpdateFreeAdPolicyDto } from './dto/free-ad-policy.dto';
+import { SettingsService } from '../settings/settings.service';
+import { RedisService } from '../common/redis/redis.service';
 import { isValidId } from '../common/utils/id.util';
 
-const FREE_AD_DURATION_DAYS = 7;
-const FREE_AD_MAX_IMPRESSIONS = 500;
+const DEFAULT_FREE_AD_DURATION_DAYS = 7;
+const DEFAULT_FREE_AD_MAX_IMPRESSIONS = 500;
+const DEFAULT_FREE_AD_LIMIT_PER_BUSINESS = 1;
+
+export interface FreeAdPolicy {
+  durationDays: number;
+  maxImpressions: number;
+  limitPerBusiness: number;
+}
 
 @Injectable()
 export class AdsService implements OnModuleInit {
@@ -33,6 +43,8 @@ export class AdsService implements OnModuleInit {
     @InjectRepository(AdPurchase) private purchaseRepository: Repository<AdPurchase>,
     @InjectRepository(ActivityLog) private activityLogRepository: Repository<ActivityLog>,
     @InjectRepository(User) private userRepository: Repository<User>,
+    private readonly settingsService: SettingsService,
+    private readonly redisService: RedisService,
     private readonly dataSource: DataSource,
   ) {}
 
@@ -81,6 +93,90 @@ export class AdsService implements OnModuleInit {
     }
   }
 
+  /**
+   * Ücretsiz işletme reklamı kurallarını veritabanından (`app_settings`) dinamik olarak okur.
+   */
+  getFreeAdPolicy(): FreeAdPolicy {
+    return {
+      durationDays: this.settingsService.getNumberSetting(
+        'free_ad_duration_days',
+        DEFAULT_FREE_AD_DURATION_DAYS,
+        1,
+      ),
+      maxImpressions: this.settingsService.getNumberSetting(
+        'free_ad_max_impressions',
+        DEFAULT_FREE_AD_MAX_IMPRESSIONS,
+        10,
+      ),
+      limitPerBusiness: this.settingsService.getNumberSetting(
+        'free_ad_limit_per_business',
+        DEFAULT_FREE_AD_LIMIT_PER_BUSINESS,
+        0,
+      ),
+    };
+  }
+
+  async updateFreeAdPolicy(dto: UpdateFreeAdPolicyDto, adminId: string): Promise<FreeAdPolicy> {
+    const updates: Record<string, number> = {};
+    if (dto.durationDays !== undefined) updates.free_ad_duration_days = dto.durationDays;
+    if (dto.maxImpressions !== undefined) updates.free_ad_max_impressions = dto.maxImpressions;
+    if (dto.limitPerBusiness !== undefined) updates.free_ad_limit_per_business = dto.limitPerBusiness;
+
+    if (Object.keys(updates).length > 0) {
+      await this.settingsService.updateSettings(updates);
+      await this.activityLogRepository.save(
+        this.activityLogRepository.create({
+          adminId,
+          activityType: ActivityType.AD_UPDATED,
+          description: 'Ücretsiz işletme reklamı politikası (DB ayarları) güncellendi',
+          metadata: updates,
+        }),
+      );
+    }
+
+    return this.getFreeAdPolicy();
+  }
+
+  private formatAd(ad: Ad) {
+    return {
+      id: ad.id,
+      _id: ad.id,
+      title: ad.title,
+      type: ad.type,
+      mediaUrl: ad.mediaUrl,
+      linkUrl: ad.linkUrl,
+      description: ad.description || '',
+      status: ad.status,
+      scope: ad.scope || AdScope.NATIONAL,
+      city: ad.city || null,
+      isFreeTier: Boolean(ad.isFreeTier),
+      businessPhone: ad.businessPhone || null,
+      packageId: ad.packageId || null,
+      startDate: ad.startDate,
+      endDate: ad.endDate,
+      clickCount: ad.clickCount || 0,
+      viewCount: ad.viewCount || 0,
+      impressionCount: ad.impressionCount || 0,
+      createdBy: ad.createdBy,
+      maxImpressions: ad.maxImpressions || 0,
+      budget: Number(ad.budget) || 0,
+      spentAmount: Number(ad.spentAmount) || 0,
+      createdAt: ad.createdAt,
+      updatedAt: ad.updatedAt,
+    };
+  }
+
+  private async invalidateAllFeedCaches() {
+    try {
+      const keys = await this.redisService.keys('feed:*');
+      if (keys.length > 0) {
+        await this.redisService.mdel(keys);
+      }
+    } catch {
+      // Cache temizleme hatası ana akışı durdurmaz
+    }
+  }
+
   async create(createAdDto: CreateAdDto, adminId: string) {
     const startDate = new Date(createAdDto.startDate);
     const endDate = new Date(createAdDto.endDate);
@@ -89,8 +185,15 @@ export class AdsService implements OnModuleInit {
       throw new BadRequestException('End date must be after start date');
     }
 
+    const scope = createAdDto.scope || AdScope.NATIONAL;
+    if (scope === AdScope.REGIONAL && (!createAdDto.city || !createAdDto.city.trim())) {
+      throw new BadRequestException('Bölgesel reklamlar için şehir bilgisi zorunludur.');
+    }
+
     const ad = this.adRepository.create({
       ...createAdDto,
+      scope,
+      city: scope === AdScope.NATIONAL ? null : createAdDto.city!.trim(),
       startDate,
       endDate,
       status: createAdDto.status || AdStatus.DRAFT,
@@ -101,17 +204,18 @@ export class AdsService implements OnModuleInit {
       spentAmount: 0,
     });
     await this.adRepository.save(ad);
+    await this.invalidateAllFeedCaches();
 
     const log = this.activityLogRepository.create({
       adminId,
       activityType: ActivityType.AD_CREATED,
       targetAdId: ad.id,
       description: `Ad created: ${ad.title}`,
-      metadata: { adId: ad.id },
+      metadata: { adId: ad.id, scope, city: ad.city },
     });
     await this.activityLogRepository.save(log);
 
-    return ad;
+    return this.formatAd(ad);
   }
 
   async findAll(status?: AdStatus, page: number = 1, limit: number = 20) {
@@ -131,26 +235,8 @@ export class AdsService implements OnModuleInit {
       .getManyAndCount();
 
     return {
-      ads: ads.map((ad) => ({
-        id: ad.id,
-        _id: ad.id,
-        title: ad.title,
-        type: ad.type,
-        mediaUrl: ad.mediaUrl,
-        linkUrl: ad.linkUrl,
-        description: ad.description || '',
-        status: ad.status,
-        startDate: ad.startDate,
-        endDate: ad.endDate,
-        clickCount: ad.clickCount || 0,
-        viewCount: ad.viewCount || 0,
-        impressionCount: ad.impressionCount || 0,
-        createdBy: ad.createdBy,
-        maxImpressions: ad.maxImpressions || 0,
-        budget: Number(ad.budget) || 0,
-        spentAmount: Number(ad.spentAmount) || 0,
-        createdAt: ad.createdAt,
-      })),
+      ads: ads.map((ad) => this.formatAd(ad)),
+      total,
       pagination: {
         page,
         limit: maxLimit,
@@ -190,33 +276,14 @@ export class AdsService implements OnModuleInit {
           cleanCity: `%${cleanCity}%`,
         },
       );
+    } else {
+      qb.andWhere('(ad.scope = :nationalScope OR ad.city IS NULL)', {
+        nationalScope: AdScope.NATIONAL,
+      });
     }
 
     const ads = await qb.orderBy('ad.createdAt', 'DESC').getMany();
-
-    return ads.map((ad) => ({
-      id: ad.id,
-      _id: ad.id,
-      title: ad.title,
-      type: ad.type,
-      mediaUrl: ad.mediaUrl,
-      linkUrl: ad.linkUrl,
-      description: ad.description || '',
-      status: ad.status,
-      scope: ad.scope,
-      city: ad.city,
-      isFreeTier: ad.isFreeTier,
-      startDate: ad.startDate,
-      endDate: ad.endDate,
-      clickCount: ad.clickCount || 0,
-      viewCount: ad.viewCount || 0,
-      impressionCount: ad.impressionCount || 0,
-      createdBy: ad.createdBy,
-      maxImpressions: ad.maxImpressions || 0,
-      budget: Number(ad.budget) || 0,
-      spentAmount: Number(ad.spentAmount) || 0,
-      createdAt: ad.createdAt,
-    }));
+    return ads.map((ad) => this.formatAd(ad));
   }
 
   async getPackages() {
@@ -284,7 +351,11 @@ export class AdsService implements OnModuleInit {
   }
 
   async getMyBusinessAds(userId: string) {
-    const [ads, freeAdCount, activePurchases] = await Promise.all([
+    const policy = this.getFreeAdPolicy();
+    const user = await this.userRepository.findOne({ where: { id: userId } });
+    const normalizedPhone = (user?.businessPhone || '').replace(/\D/g, '');
+
+    const [ads, freeAdCountByUser, freeAdCountByPhone, activePurchases] = await Promise.all([
       this.adRepository.find({
         where: { createdBy: userId },
         order: { createdAt: 'DESC' },
@@ -292,6 +363,11 @@ export class AdsService implements OnModuleInit {
       this.adRepository.count({
         where: { createdBy: userId, isFreeTier: true },
       }),
+      normalizedPhone
+        ? this.adRepository.count({
+            where: { businessPhone: normalizedPhone, isFreeTier: true },
+          })
+        : Promise.resolve(0),
       this.purchaseRepository.find({
         where: {
           userId,
@@ -302,20 +378,32 @@ export class AdsService implements OnModuleInit {
       }),
     ]);
 
+    const usedFreeAds = Math.max(freeAdCountByUser, freeAdCountByPhone);
+    const remainingFreeAds = Math.max(0, policy.limitPerBusiness - usedFreeAds);
+
     return {
-      hasUsedFreeAd: freeAdCount > 0,
+      hasUsedFreeAd: remainingFreeAds <= 0,
       freeTierPolicy: {
-        durationDays: FREE_AD_DURATION_DAYS,
-        maxImpressions: FREE_AD_MAX_IMPRESSIONS,
+        durationDays: policy.durationDays,
+        maxImpressions: policy.maxImpressions,
+        limitPerBusiness: policy.limitPerBusiness,
+        usedFreeAds,
+        remainingFreeAds,
       },
       availableCredits: activePurchases.reduce((sum, p) => sum + p.remainingAdCredits, 0),
       purchases: activePurchases,
-      ads: ads.map((ad) => ad.toObject()),
+      ads: ads.map((ad) => this.formatAd(ad)),
     };
   }
 
   async createFreeBusinessAd(userId: string, dto: CreateBusinessAdDto) {
     const user = await this.assertBusinessProfileCompleted(userId);
+    const policy = this.getFreeAdPolicy();
+
+    if (policy.limitPerBusiness <= 0) {
+      throw new ForbiddenException('Ücretsiz işletme reklamı kampanyası şu anda kapalıdır.');
+    }
+
     const scope = dto.scope || AdScope.REGIONAL;
     if (scope === AdScope.REGIONAL && (!dto.city || !dto.city.trim())) {
       throw new BadRequestException('Bölgesel reklamlar için şehir bilgisi zorunludur.');
@@ -323,31 +411,38 @@ export class AdsService implements OnModuleInit {
 
     const normalizedPhone = (user.businessPhone || '').replace(/\D/g, '');
 
-    return this.dataSource.transaction(async (manager) => {
-      // Kullanıcı veya aynı işletme telefonu başına 1 adet ücretsiz reklam hakkını kontrol et
-      const existingByUser = await manager.findOne(Ad, {
+    const saved = await this.dataSource.transaction(async (manager) => {
+      // Eşzamanlı çift istekte limitin aşılmasını önlemek için PostgreSQL advisory lock
+      await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`free_ad:${userId}`]);
+      if (normalizedPhone) {
+        await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+          `free_ad_phone:${normalizedPhone}`,
+        ]);
+      }
+
+      const usedByUser = await manager.count(Ad, {
         where: { createdBy: userId, isFreeTier: true },
       });
-      if (existingByUser) {
+      if (usedByUser >= policy.limitPerBusiness) {
         throw new ForbiddenException(
-          'Ücretsiz reklam hakkınızı (1 hafta / 500 görüntülenme) zaten kullandınız. Yeni reklam vermek için bir reklam paketi satın almalısınız.',
+          `Ücretsiz reklam hakkınızı (${policy.limitPerBusiness} hak / ${policy.durationDays} gün / ${policy.maxImpressions} görüntülenme) doldurdunuz. Yeni reklam vermek için bir reklam paketi satın almalısınız.`,
         );
       }
 
       if (normalizedPhone) {
-        const existingByPhone = await manager.findOne(Ad, {
+        const usedByPhone = await manager.count(Ad, {
           where: { businessPhone: normalizedPhone, isFreeTier: true },
         });
-        if (existingByPhone) {
+        if (usedByPhone >= policy.limitPerBusiness) {
           throw new ForbiddenException(
-            'Bu işletme telefon numarasıyla ücretsiz reklam hakkı daha önce kullanılmış.',
+            `Bu işletme telefon numarasıyla tanımlı ${policy.limitPerBusiness} adet ücretsiz reklam hakkı zaten kullanılmış.`,
           );
         }
       }
 
       const autoApprove = process.env.AUTO_APPROVE_FREE_ADS === 'true';
       const startDate = new Date();
-      const endDate = new Date(startDate.getTime() + FREE_AD_DURATION_DAYS * 24 * 60 * 60 * 1000);
+      const endDate = new Date(startDate.getTime() + policy.durationDays * 24 * 60 * 60 * 1000);
 
       const ad = manager.create(Ad, {
         title: dto.title,
@@ -363,7 +458,7 @@ export class AdsService implements OnModuleInit {
         status: autoApprove ? AdStatus.ACTIVE : AdStatus.PENDING_REVIEW,
         startDate,
         endDate,
-        maxImpressions: FREE_AD_MAX_IMPRESSIONS,
+        maxImpressions: policy.maxImpressions,
         budget: 0,
         spentAmount: 0,
         createdBy: userId,
@@ -372,9 +467,11 @@ export class AdsService implements OnModuleInit {
         impressionCount: 0,
       });
 
-      const saved = await manager.save(Ad, ad);
-      return saved.toObject();
+      return manager.save(Ad, ad);
     });
+
+    await this.invalidateAllFeedCaches();
+    return this.formatAd(saved);
   }
 
   async approveAd(adId: string, adminId: string) {
@@ -389,11 +486,17 @@ export class AdsService implements OnModuleInit {
     const now = new Date();
     ad.status = AdStatus.ACTIVE;
     if (ad.isFreeTier) {
+      const policy = this.getFreeAdPolicy();
+      const snapshotDays =
+        ad.startDate && ad.endDate
+          ? Math.max(1, Math.round((new Date(ad.endDate).getTime() - new Date(ad.startDate).getTime()) / (24 * 60 * 60 * 1000)))
+          : policy.durationDays;
       ad.startDate = now;
-      ad.endDate = new Date(now.getTime() + FREE_AD_DURATION_DAYS * 24 * 60 * 60 * 1000);
+      ad.endDate = new Date(now.getTime() + snapshotDays * 24 * 60 * 60 * 1000);
     }
 
     const saved = await this.adRepository.save(ad);
+    await this.invalidateAllFeedCaches();
     await this.activityLogRepository.save(
       this.activityLogRepository.create({
         adminId,
@@ -404,12 +507,16 @@ export class AdsService implements OnModuleInit {
       }),
     );
 
-    return saved.toObject();
+    return this.formatAd(saved);
   }
 
-  async purchasePackage(userId: string, packageId: string, dto: PurchaseAdPackageDto) {
-    if (!isValidId(packageId)) {
-      throw new BadRequestException('Geçersiz paket kimliği.');
+  /**
+   * Yalnızca yöneticilerin manuel reklam paketi kredisi tanımlaması içindir.
+   * Normal işletme kullanıcıları `/payments/packages/:packageId/checkout` ödeme akışını kullanmalıdır.
+   */
+  async grantPackageCreditAdmin(targetUserId: string, packageId: string, dto: PurchaseAdPackageDto) {
+    if (!isValidId(packageId) || !isValidId(targetUserId)) {
+      throw new BadRequestException('Geçersiz paket veya kullanıcı kimliği.');
     }
 
     const pkg = await this.packageRepository.findOne({
@@ -420,12 +527,12 @@ export class AdsService implements OnModuleInit {
     }
 
     const purchase = this.purchaseRepository.create({
-      userId,
+      userId: targetUserId,
       packageId: pkg.id,
       amountPaid: Number(pkg.price),
       currency: pkg.currency,
       paymentStatus: PaymentStatus.PAID,
-      paymentReference: dto.paymentReference || `PKG-${Date.now()}`,
+      paymentReference: dto.paymentReference || `ADMIN-GRANT-${Date.now()}`,
       remainingAdCredits: 1,
     });
 
@@ -438,7 +545,7 @@ export class AdsService implements OnModuleInit {
 
   async createPaidBusinessAd(userId: string, dto: CreatePaidBusinessAdDto) {
     await this.assertBusinessProfileCompleted(userId);
-    return this.dataSource.transaction(async (manager) => {
+    const saved = await this.dataSource.transaction(async (manager) => {
       const purchase = await manager.findOne(AdPurchase, {
         where: { id: dto.purchaseId, userId, paymentStatus: PaymentStatus.PAID },
         lock: { mode: 'pessimistic_write' },
@@ -490,8 +597,11 @@ export class AdsService implements OnModuleInit {
       purchase.adId = savedAd.id;
       await manager.save(AdPurchase, purchase);
 
-      return savedAd.toObject();
+      return savedAd;
     });
+
+    await this.invalidateAllFeedCaches();
+    return this.formatAd(saved);
   }
 
   async findOne(adId: string) {
@@ -504,26 +614,7 @@ export class AdsService implements OnModuleInit {
       throw new NotFoundException('Ad not found');
     }
 
-    return {
-      id: ad.id,
-      _id: ad.id,
-      title: ad.title,
-      type: ad.type,
-      mediaUrl: ad.mediaUrl,
-      linkUrl: ad.linkUrl,
-      description: ad.description || '',
-      status: ad.status,
-      startDate: ad.startDate,
-      endDate: ad.endDate,
-      clickCount: ad.clickCount || 0,
-      viewCount: ad.viewCount || 0,
-      impressionCount: ad.impressionCount || 0,
-      createdBy: ad.createdBy,
-      maxImpressions: ad.maxImpressions || 0,
-      budget: Number(ad.budget) || 0,
-      spentAmount: Number(ad.spentAmount) || 0,
-      createdAt: ad.createdAt,
-    };
+    return this.formatAd(ad);
   }
 
   async update(adId: string, updateAdDto: UpdateAdDto, adminId: string) {
@@ -544,8 +635,15 @@ export class AdsService implements OnModuleInit {
       throw new BadRequestException('End date must be after start date');
     }
 
+    if (updateAdDto.scope === AdScope.NATIONAL) {
+      updateData.city = null;
+    } else if (updateAdDto.city !== undefined && updateAdDto.city !== null) {
+      updateData.city = updateAdDto.city.trim();
+    }
+
     Object.assign(ad, updateData);
     await this.adRepository.save(ad);
+    await this.invalidateAllFeedCaches();
 
     const log = this.activityLogRepository.create({
       adminId,
@@ -556,7 +654,7 @@ export class AdsService implements OnModuleInit {
     });
     await this.activityLogRepository.save(log);
 
-    return ad;
+    return this.formatAd(ad);
   }
 
   async delete(adId: string, adminId: string) {
@@ -570,6 +668,7 @@ export class AdsService implements OnModuleInit {
     }
 
     await this.adRepository.delete({ id: adId });
+    await this.invalidateAllFeedCaches();
 
     const log = this.activityLogRepository.create({
       adminId,
@@ -583,14 +682,37 @@ export class AdsService implements OnModuleInit {
     return { success: true };
   }
 
-  async recordImpression(adId: string) {
-    if (!isValidId(adId)) return;
+  /**
+   * Aynı kullanıcı tarafından 1 saat içinde tekrarlanan görüntülenmeleri tekilleştirir,
+   * görüntülenme kotası veya süresi dolduğu saniye reklamı EXPIRED yapar ve feed önbelleğini temizler.
+   */
+  async recordImpression(adId: string, viewerUserId?: string) {
+    if (!isValidId(adId)) return { counted: false };
 
-    await this.adRepository.increment({ id: adId }, 'impressionCount', 1);
+    if (viewerUserId) {
+      const dedupeKey = `ad:imp:${adId}:${viewerUserId}`;
+      const isFirstInWindow = await this.redisService.setNx(dedupeKey, '1', 3600);
+      if (!isFirstInWindow) {
+        return { counted: false, deduplicated: true };
+      }
+    }
 
-    // Görüntülenme kotası (örn. 500) veya süre dolduysa reklamı otomatik olarak kaldır (EXPIRED)
+    // Yalnızca aktif ve kotası henüz dolmamış reklamın sayacını artır
+    const incRes = await this.adRepository
+      .createQueryBuilder()
+      .update(Ad)
+      .set({ impressionCount: () => '"impressionCount" + 1' })
+      .where('id = :adId', { adId })
+      .andWhere('status = :activeStatus', { activeStatus: AdStatus.ACTIVE })
+      .andWhere('(maxImpressions = 0 OR impressionCount < maxImpressions)')
+      .execute();
+
+    if (!incRes.affected) {
+      return { counted: false };
+    }
+
     const now = new Date();
-    await this.adRepository
+    const expiredRes = await this.adRepository
       .createQueryBuilder()
       .update(Ad)
       .set({ status: AdStatus.EXPIRED })
@@ -600,13 +722,21 @@ export class AdsService implements OnModuleInit {
         now,
       })
       .execute();
+
+    if (expiredRes.affected && expiredRes.affected > 0) {
+      await this.invalidateAllFeedCaches();
+    }
+
+    return { counted: true, expired: Boolean(expiredRes.affected) };
   }
 
   async recordClick(adId: string) {
+    if (!isValidId(adId)) return;
     await this.adRepository.increment({ id: adId }, 'clickCount', 1);
   }
 
   async recordView(adId: string) {
+    if (!isValidId(adId)) return;
     await this.adRepository.increment({ id: adId }, 'viewCount', 1);
   }
 
@@ -643,11 +773,12 @@ export class AdsService implements OnModuleInit {
       .addSelect('SUM(ad.budget)', 'totalBudget')
       .getRawOne();
 
-    const totalClicks = parseInt(statsRaw?.totalClicks || '0');
-    const totalViews = parseInt(statsRaw?.totalViews || '0');
-    const totalImpressions = parseInt(statsRaw?.totalImpressions || '0');
+    const totalClicks = parseInt(statsRaw?.totalClicks || '0', 10);
+    const totalViews = parseInt(statsRaw?.totalViews || '0', 10);
+    const totalImpressions = parseInt(statsRaw?.totalImpressions || '0', 10);
     const totalSpent = parseFloat(statsRaw?.totalSpent || '0');
     const totalBudget = parseFloat(statsRaw?.totalBudget || '0');
+    const ctrPercent = totalImpressions > 0 ? (totalClicks / totalImpressions) * 100 : 0;
 
     return {
       totalAds,
@@ -657,7 +788,8 @@ export class AdsService implements OnModuleInit {
       totalClicks,
       totalViews,
       totalImpressions,
-      totalCTR: totalImpressions > 0 ? (totalClicks / totalImpressions) * 100 : 0,
+      totalCTR: ctrPercent,
+      ctr: ctrPercent,
       totalSpent,
       totalBudget,
       remainingBudget: totalBudget - totalSpent,

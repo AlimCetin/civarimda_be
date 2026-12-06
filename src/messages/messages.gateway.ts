@@ -13,14 +13,33 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { IsNull, Repository } from 'typeorm';
 import { User } from '../entities/user.entity';
 import { MessagesService } from './messages.service';
+import { RedisService } from '../common/redis/redis.service';
 
 const UUID_V4_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SOCKET_MSG_WINDOW_MS = 10_000;
 const SOCKET_MSG_MAX_COUNT = 20;
 
+const WS_DEFAULT_ORIGINS = [
+  'http://localhost:3000',
+  'http://localhost:19006',
+  'http://10.0.2.2:3000',
+  'https://civarimda.com.tr',
+  'https://www.civarimda.com.tr',
+  'https://admin.civarimda.com.tr',
+  'https://civarimda.onrender.com',
+];
+
+function getWsAllowedOrigins(): string[] {
+  const configured = (process.env.CORS_ORIGIN || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s && s !== '*');
+  return Array.from(new Set([...WS_DEFAULT_ORIGINS, ...configured]));
+}
+
 @WebSocketGateway({
   cors: {
-    origin: process.env.CORS_ORIGIN?.split(',') || ['http://localhost:3000', 'http://localhost:19006', 'http://10.0.2.2:3000'],
+    origin: getWsAllowedOrigins(),
     credentials: true,
   },
 })
@@ -36,6 +55,7 @@ export class MessagesGateway implements OnGatewayConnection, OnGatewayDisconnect
     @InjectRepository(User) private userRepository: Repository<User>,
     private messagesService: MessagesService,
     private configService: ConfigService,
+    private readonly redisService: RedisService,
   ) {}
 
   async handleConnection(client: Socket) {
@@ -52,10 +72,23 @@ export class MessagesGateway implements OnGatewayConnection, OnGatewayDisconnect
         return;
       }
 
-      const payload = this.jwtService.verify<{ id: string; type?: string }>(token, { secret });
-      if (payload.type === 'refresh') {
+      const payload = this.jwtService.verify<{ id: string; type?: string; tv?: number }>(token, { secret });
+      if (payload.type !== 'access') {
         client.disconnect();
         return;
+      }
+
+      const cachedVersionRaw = await this.redisService.get(`auth:tv:${payload.id}`);
+      if (cachedVersionRaw) {
+        const currentVersion = parseInt(cachedVersionRaw, 10);
+        if (
+          !Number.isNaN(currentVersion) &&
+          ((payload.tv === undefined && currentVersion > 1) ||
+            (payload.tv !== undefined && payload.tv !== currentVersion))
+        ) {
+          client.disconnect();
+          return;
+        }
       }
 
       const user = await this.userRepository.findOne({

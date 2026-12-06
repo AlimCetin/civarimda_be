@@ -1,7 +1,8 @@
-import { Injectable, OnModuleInit, Logger } from '@nestjs/common';
+import { Injectable, OnModuleInit, Logger, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { AppSetting } from '../entities/app-setting.entity';
+import { StorageService } from '../common/storage/storage.service';
 
 @Injectable()
 export class SettingsService implements OnModuleInit {
@@ -11,6 +12,7 @@ export class SettingsService implements OnModuleInit {
   constructor(
     @InjectRepository(AppSetting)
     private settingsRepo: Repository<AppSetting>,
+    @Optional() private readonly storageService?: StorageService,
   ) {}
 
   async onModuleInit() {
@@ -35,8 +37,8 @@ export class SettingsService implements OnModuleInit {
     const defaults: Partial<AppSetting>[] = [
       {
         key: 'storage_provider',
-        value: 'local', // 'local' | 'cloudinary' | 's3'
-        description: 'Medya depolama sağlayıcısı (local, cloudinary, s3)',
+        value: 'local', // 'local' | 'r2' | 'cloudinary' | 's3'
+        description: 'Medya depolama sağlayıcısı (local, r2, cloudinary, s3)',
         type: 'string',
         isSecret: false,
         isPublic: false,
@@ -145,6 +147,38 @@ export class SettingsService implements OnModuleInit {
         isSecret: false,
         isPublic: true,
       },
+      {
+        key: 'free_ad_duration_days',
+        value: '7',
+        description: 'İşletme ücretsiz reklam süresi (gün)',
+        type: 'number',
+        isSecret: false,
+        isPublic: true,
+      },
+      {
+        key: 'free_ad_max_impressions',
+        value: '500',
+        description: 'İşletme ücretsiz reklamı maksimum görüntülenme limiti',
+        type: 'number',
+        isSecret: false,
+        isPublic: true,
+      },
+      {
+        key: 'free_ad_limit_per_business',
+        value: '1',
+        description: 'İşletme başına (hesap ve telefon bazlı) ücretsiz reklam hakkı sayısı',
+        type: 'number',
+        isSecret: false,
+        isPublic: true,
+      },
+      {
+        key: 'qr_referral_reward_threshold',
+        value: '500',
+        description: 'İşletme QR kodu ile kazanılacak ücretsiz reklam/ödül için gereken davet edilen kullanıcı sayısı',
+        type: 'number',
+        isSecret: false,
+        isPublic: true,
+      },
     ];
 
     for (const d of defaults) {
@@ -178,6 +212,14 @@ export class SettingsService implements OnModuleInit {
     return this.cache.get(key) ?? defaultValue;
   }
 
+  getNumberSetting(key: string, defaultValue: number, minValue = 1): number {
+    const raw = this.cache.get(key);
+    if (raw === undefined || raw === '') return defaultValue;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < minValue) return defaultValue;
+    return Math.floor(parsed);
+  }
+
   async updateSettings(updates: Record<string, any>): Promise<{ success: boolean; updatedCount: number }> {
     let count = 0;
     for (const [key, value] of Object.entries(updates)) {
@@ -208,6 +250,18 @@ export class SettingsService implements OnModuleInit {
   async testStorageConnection(provider: string, config?: Record<string, string>): Promise<{ success: boolean; message: string }> {
     if (provider === 'local') {
       return { success: true, message: 'Yerel disk depolama aktif ve erişilebilir durumda.' };
+    }
+
+    if (provider === 'r2') {
+      if (this.storageService) {
+        return this.storageService.testR2Connection({
+          accountId: config?.r2_account_id,
+          accessKeyId: config?.r2_access_key_id,
+          secretAccessKey: config?.r2_secret_access_key,
+          bucketName: config?.r2_bucket_name,
+        });
+      }
+      return { success: false, message: 'StorageService başlatılamadı.' };
     }
 
     if (provider === 'cloudinary') {

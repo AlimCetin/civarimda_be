@@ -23,25 +23,33 @@ import { ErrorTrackingModule } from './error-tracking/error-tracking.module';
 import { AppointmentsModule } from './appointments/appointments.module';
 import { AppVersionsModule } from './app-versions/app-versions.module';
 import { OtaUpdatesModule } from './ota-updates/ota-updates.module';
+import { ConfessionsModule } from './confessions/confessions.module';
+import { ReferralsModule } from './referrals/referrals.module';
 import { AppController } from './app.controller';
 import { AppLoggerService } from './common/logger/logger.service';
 import { RedisModule } from './common/redis/redis.module';
+import { RedisService } from './common/redis/redis.service';
+import { RedisThrottlerStorage } from './common/throttler/redis-throttler.storage';
 import { HealthModule } from './health/health.module';
 
 @Module({
   imports: [
     ConfigModule,
-    ThrottlerModule.forRootAsync({
-      imports: [ConfigModule],
-      inject: [ConfigService],
-      useFactory: (configService: ConfigService) => ({
-        throttlers: [{
-          ttl: configService.get<number>('THROTTLE_TTL', 60),
-          limit: configService.get<number>('THROTTLE_LIMIT', 100),
-        }],
-      }),
-    }),
     RedisModule,
+    ThrottlerModule.forRootAsync({
+      imports: [ConfigModule, RedisModule],
+      inject: [ConfigService, RedisService],
+      useFactory: (configService: ConfigService, redisService: RedisService) => {
+        const rawTtl = Number(configService.get<number>('THROTTLE_TTL', 60000));
+        // @nestjs/throttler v6 milisaniye bekler; eski env'de saniye (örn. 60) verilmişse otomatik ms'ye çevir
+        const ttlMs = Number.isFinite(rawTtl) && rawTtl > 0 ? (rawTtl < 1000 ? rawTtl * 1000 : rawTtl) : 60000;
+        const limit = Number(configService.get<number>('THROTTLE_LIMIT', 100)) || 100;
+        return {
+          throttlers: [{ ttl: ttlMs, limit }],
+          storage: new RedisThrottlerStorage(redisService),
+        };
+      },
+    }),
     DatabaseModule,
     HealthModule,
     AuthModule,
@@ -63,6 +71,8 @@ import { HealthModule } from './health/health.module';
     AppointmentsModule,
     AppVersionsModule,
     OtaUpdatesModule,
+    ConfessionsModule,
+    ReferralsModule,
   ],
   controllers: [AppController],
   providers: [

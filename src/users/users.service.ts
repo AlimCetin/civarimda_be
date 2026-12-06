@@ -11,6 +11,7 @@ import { Notification } from '../entities/notification.entity';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { SetupBusinessProfileDto } from './dto/business-profile.dto';
 import { RedisService } from '../common/redis/redis.service';
+import { getMutuallyBlockedUserIds } from '../common/utils/block.util';
 
 @Injectable()
 export class UsersService {
@@ -79,41 +80,44 @@ export class UsersService {
     return result;
   }
 
-  async search(query: string) {
+  async search(query: string, currentUserId?: string) {
     if (!query || query.trim().length < 2) {
       return [];
     }
 
+    const blockedSet = await getMutuallyBlockedUserIds(this.userRepository, currentUserId);
     const normalizedQuery = query.trim().toLowerCase();
     const cacheKey = `search:users:${normalizedQuery}`;
 
+    let result: any[] | null = null;
     const cached = await this.redisService.get(cacheKey);
     if (cached) {
-      return JSON.parse(cached);
+      result = JSON.parse(cached);
+    } else {
+      try {
+        const users = await this.userRepository
+          .createQueryBuilder('user')
+          .where('user.deletedAt IS NULL')
+          .andWhere('user.fullName ILIKE :q', { q: `%${query.trim()}%` })
+          .select(['user.id', 'user.fullName', 'user.avatar', 'user.bio'])
+          .limit(30)
+          .getMany();
+
+        result = users.map((user) => ({
+          ...user,
+          id: user.id,
+          _id: user.id,
+          username: user.fullName,
+        }));
+
+        await this.redisService.set(cacheKey, JSON.stringify(result), 300);
+      } catch (error) {
+        console.error('Search error:', error);
+        return [];
+      }
     }
 
-    try {
-      const users = await this.userRepository
-        .createQueryBuilder('user')
-        .where('user.deletedAt IS NULL')
-        .andWhere('user.fullName ILIKE :q', { q: `%${query.trim()}%` })
-        .select(['user.id', 'user.fullName', 'user.avatar', 'user.bio'])
-        .limit(20)
-        .getMany();
-
-      const result = users.map((user) => ({
-        ...user,
-        id: user.id,
-        _id: user.id,
-        username: user.fullName,
-      }));
-
-      await this.redisService.set(cacheKey, JSON.stringify(result), 300);
-      return result;
-    } catch (error) {
-      console.error('Search error:', error);
-      return [];
-    }
+    return (result || []).filter((u) => !blockedSet.has(u.id)).slice(0, 20);
   }
 
   async follow(userId: string, currentUserId: string) {
@@ -192,6 +196,12 @@ export class UsersService {
 
     await this.unfollow(userId, currentUserId);
     await this.unfollow(currentUserId, userId);
+    await Promise.all([
+      this.redisService.del(`user:${currentUserId}`),
+      this.redisService.del(`user:${userId}`),
+      this.invalidateFeedCache(currentUserId),
+      this.invalidateFeedCache(userId),
+    ]);
     return { message: 'Blocked successfully' };
   }
 
@@ -203,6 +213,12 @@ export class UsersService {
       currentUser.blockedUsers = (currentUser.blockedUsers || []).filter((id) => id !== userId);
       await this.userRepository.save(currentUser);
     }
+    await Promise.all([
+      this.redisService.del(`user:${currentUserId}`),
+      this.redisService.del(`user:${userId}`),
+      this.invalidateFeedCache(currentUserId),
+      this.invalidateFeedCache(userId),
+    ]);
     return { message: 'Unblocked successfully' };
   }
 
@@ -267,6 +283,10 @@ export class UsersService {
 
     if (visibleFollowerIds.length === 0) return [];
 
+    const blockedSet = await getMutuallyBlockedUserIds(this.userRepository, currentUserId);
+    visibleFollowerIds = visibleFollowerIds.filter((id) => !blockedSet.has(id));
+    if (visibleFollowerIds.length === 0) return [];
+
     const followers = await this.userRepository.find({
       where: { id: In(visibleFollowerIds), deletedAt: IsNull() },
       select: ['id', 'fullName', 'avatar'],
@@ -312,6 +332,10 @@ export class UsersService {
       visibleFollowingIds = followingIds.filter((id) => !user.hiddenFollowing.includes(id));
     }
 
+    if (visibleFollowingIds.length === 0) return [];
+
+    const blockedSet = await getMutuallyBlockedUserIds(this.userRepository, currentUserId);
+    visibleFollowingIds = visibleFollowingIds.filter((id) => !blockedSet.has(id));
     if (visibleFollowingIds.length === 0) return [];
 
     const following = await this.userRepository.find({

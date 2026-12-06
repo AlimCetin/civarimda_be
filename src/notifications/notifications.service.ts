@@ -4,6 +4,7 @@ import { Repository, In, IsNull } from 'typeorm';
 import { Notification } from '../entities/notification.entity';
 import { User } from '../entities/user.entity';
 import { RedisService } from '../common/redis/redis.service';
+import { getMutuallyBlockedUserIds } from '../common/utils/block.util';
 
 @Injectable()
 export class NotificationsService {
@@ -16,13 +17,24 @@ export class NotificationsService {
   async getUserNotifications(userId: string, page: number = 1, limit: number = 20) {
     const skip = (page - 1) * limit;
     const maxLimit = Math.min(limit, 50);
+    const blockedSet = await getMutuallyBlockedUserIds(this.userRepository, userId);
 
-    const notifications = await this.notificationRepository.find({
-      where: { userId, deletedAt: IsNull() },
-      order: { createdAt: 'DESC' },
-      skip,
-      take: maxLimit,
-    });
+    const qb = this.notificationRepository
+      .createQueryBuilder('n')
+      .where('n.userId = :userId', { userId })
+      .andWhere('n.deletedAt IS NULL');
+
+    if (blockedSet.size > 0) {
+      qb.andWhere('(n.fromUserId IS NULL OR n.fromUserId NOT IN (:...blockedIds))', {
+        blockedIds: Array.from(blockedSet),
+      });
+    }
+
+    const notifications = await qb
+      .orderBy('n.createdAt', 'DESC')
+      .skip(skip)
+      .take(maxLimit)
+      .getMany();
 
     const fromUserIds = Array.from(new Set(notifications.map((n) => n.fromUserId).filter(Boolean)));
     let fromUserMap = new Map<string, User>();

@@ -1,7 +1,8 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { RedisService } from '../common/redis/redis.service';
+import { StorageService } from '../common/storage/storage.service';
 
 @Injectable()
 export class HealthService {
@@ -10,15 +11,17 @@ export class HealthService {
   constructor(
     @InjectDataSource() private dataSource: DataSource,
     private redisService: RedisService,
+    @Optional() private storageService?: StorageService,
   ) {}
 
   /**
-   * Get detailed health status including database and Redis
+   * Get detailed health status including database, Redis, and storage quota
    */
   async getDetailedHealth() {
-    const [dbStatus, redisStatus] = await Promise.all([
+    const [dbStatus, redisStatus, storageQuota] = await Promise.all([
       this.checkDatabase(),
       this.checkRedis(),
+      this.storageService ? this.storageService.getQuotaStatus(false).catch(() => null) : null,
     ]);
 
     const isHealthy = dbStatus.status === 'up' && redisStatus.status === 'up';
@@ -33,6 +36,7 @@ export class HealthService {
         database: dbStatus,
         redis: redisStatus,
       },
+      storage: storageQuota,
       system: this.getSystemInfo(),
     };
   }

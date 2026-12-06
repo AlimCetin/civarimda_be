@@ -11,12 +11,14 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../guards/jwt.guard';
+import { OptionalJwtAuthGuard } from '../guards/optional-jwt.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { User } from '../entities/user.entity';
 import { CampaignsService } from './campaigns.service';
 import {
   AddItemCommentDto,
   CreateCampaignDto,
+  RedeemCampaignCodeDto,
   UpdateCampaignDto,
 } from './dto/campaign.dto';
 
@@ -25,13 +27,23 @@ export class CampaignsController {
   constructor(private campaignsService: CampaignsService) {}
 
   @Get()
+  @UseGuards(OptionalJwtAuthGuard)
   async findAll(
+    @CurrentUser() user: User | null,
     @Query('city') city?: string,
     @Query('lat') lat?: number,
     @Query('lng') lng?: number,
     @Query('radius') radius?: number,
+    @Query('includeExpired') includeExpired?: string,
   ) {
-    return this.campaignsService.findAll(city, lat, lng, radius);
+    return this.campaignsService.findAll(
+      city,
+      lat,
+      lng,
+      radius,
+      user?.id,
+      includeExpired === 'true',
+    );
   }
 
   @Get('me')
@@ -46,15 +58,28 @@ export class CampaignsController {
     return this.campaignsService.getMyCodes(user.id);
   }
 
+  @Post('redeem')
+  @UseGuards(JwtAuthGuard)
+  async redeemCode(@Body() body: RedeemCampaignCodeDto, @CurrentUser() user: User) {
+    return this.campaignsService.redeemCode(body.code, user.id, user.role);
+  }
+
+  @Get(':id/codes')
+  @UseGuards(JwtAuthGuard)
+  async getCampaignCodes(@Param('id') id: string, @CurrentUser() user: User) {
+    return this.campaignsService.getCampaignCodes(id, user.id, user.role);
+  }
+
   @Get(':id')
-  async findOne(@Param('id') id: string) {
-    return this.campaignsService.findOne(id);
+  @UseGuards(OptionalJwtAuthGuard)
+  async findOne(@Param('id') id: string, @CurrentUser() user: User | null) {
+    return this.campaignsService.findOne(id, user?.id);
   }
 
   @Post()
   @UseGuards(JwtAuthGuard)
   async create(@Body() body: CreateCampaignDto, @CurrentUser() user: User) {
-    return this.campaignsService.create(user.id, body);
+    return this.campaignsService.create(user.id, body, user.role);
   }
 
   @Patch(':id')
@@ -88,8 +113,9 @@ export class CampaignsController {
   }
 
   @Get(':id/comments')
-  async getComments(@Param('id') id: string) {
-    return this.campaignsService.getComments(id);
+  @UseGuards(OptionalJwtAuthGuard)
+  async getComments(@Param('id') id: string, @CurrentUser() user: User | null) {
+    return this.campaignsService.getComments(id, user?.id);
   }
 
   @Post(':id/comments')

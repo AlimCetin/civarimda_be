@@ -1,13 +1,21 @@
-import { Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  ForbiddenException,
+  BadRequestException,
+  Optional,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository, In, IsNull } from 'typeorm';
-import { Post } from '../entities/post.entity';
+import { Post, PostVisibility } from '../entities/post.entity';
 import { Comment } from '../entities/comment.entity';
 import { Notification } from '../entities/notification.entity';
 import { User } from '../entities/user.entity';
-import { Ad, AdStatus } from '../entities/ad.entity';
+import { Ad, AdScope, AdStatus } from '../entities/ad.entity';
 import { RedisService } from '../common/redis/redis.service';
+import { StorageService } from '../common/storage/storage.service';
 import { isValidId } from '../common/utils/id.util';
+import { getMutuallyBlockedUserIds } from '../common/utils/block.util';
 
 @Injectable()
 export class PostsService {
@@ -19,43 +27,127 @@ export class PostsService {
     @InjectRepository(Ad) private adRepository: Repository<Ad>,
     private readonly redisService: RedisService,
     private readonly dataSource: DataSource,
+    @Optional() private readonly storageService?: StorageService,
   ) {}
 
-  async create(
-    userId: string,
-    image: string | undefined,
-    caption: string,
-    isPrivate: boolean = false,
-    hiddenFromFollowers: string[] = [],
-    video?: string,
-  ) {
-    if (!image && !video) {
-      throw new BadRequestException('Either image or video is required');
+  /**
+   * Gönderi görünürlük enum'u ile eski `isPrivate` / `hiddenFromFollowers` alanlarını tutarlı şekilde normalize eder.
+   */
+  private resolveVisibilityState(params: {
+    visibility?: PostVisibility;
+    isPrivate?: boolean;
+    allowedUsers?: string[];
+    hiddenFromFollowers?: string[];
+  }): {
+    visibility: PostVisibility;
+    isPrivate: boolean;
+    allowedUsers: string[];
+    hiddenFromFollowers: string[];
+  } {
+    const allowedUsers = Array.from(new Set((params.allowedUsers || []).filter(Boolean)));
+    const hiddenFromFollowers = Array.from(
+      new Set((params.hiddenFromFollowers || []).filter(Boolean)),
+    );
+
+    let visibility = params.visibility;
+    if (!visibility) {
+      if (allowedUsers.length > 0) {
+        visibility = PostVisibility.SELECTED_USERS;
+      } else if (params.isPrivate) {
+        visibility =
+          hiddenFromFollowers.length > 0
+            ? PostVisibility.EXCLUDED_FOLLOWERS
+            : PostVisibility.FOLLOWERS;
+      } else {
+        visibility = PostVisibility.PUBLIC;
+      }
     }
 
-    const post = this.postRepository.create({
-      userId,
-      image: image || null,
-      video: video || null,
-      caption: caption || '',
-      likes: [],
-      commentCount: 0,
-      isHidden: false,
-      isPrivate: isPrivate || false,
-      hiddenFromFollowers: hiddenFromFollowers || [],
-    });
+    if (visibility === PostVisibility.PUBLIC) {
+      return {
+        visibility,
+        isPrivate: false,
+        allowedUsers: [],
+        hiddenFromFollowers: [],
+      };
+    }
 
-    await this.postRepository.save(post);
-    await this.invalidateFeedCache(userId);
+    if (visibility === PostVisibility.SELECTED_USERS) {
+      return {
+        visibility,
+        isPrivate: true,
+        allowedUsers,
+        hiddenFromFollowers: [],
+      };
+    }
 
+    if (visibility === PostVisibility.EXCLUDED_FOLLOWERS) {
+      return {
+        visibility,
+        isPrivate: true,
+        allowedUsers: [],
+        hiddenFromFollowers,
+      };
+    }
+
+    // PostVisibility.FOLLOWERS
     return {
-      ...post,
-      id: post.id,
-      _id: post.id,
+      visibility: PostVisibility.FOLLOWERS,
+      isPrivate: true,
+      allowedUsers: [],
+      hiddenFromFollowers: [],
     };
   }
 
-  async getLikes(postId: string, currentUserId: string, page: number = 1, limit: number = 20) {
+  /**
+   * Bir kullanıcının gönderiyi görüp göremeyeceğini (engelleme + gizlilik + allowlist + blocklist) doğrular.
+   */
+  private canUserViewPost(
+    post: Post,
+    postOwner: User | null,
+    viewerId: string,
+    isFollowingOverride?: boolean,
+  ): boolean {
+    if (post.userId === viewerId) return true;
+    if (post.isHidden) return false;
+
+    const visibility =
+      post.visibility ||
+      (post.isPrivate
+        ? post.hiddenFromFollowers?.length
+          ? PostVisibility.EXCLUDED_FOLLOWERS
+          : PostVisibility.FOLLOWERS
+        : PostVisibility.PUBLIC);
+
+    if (visibility === PostVisibility.PUBLIC) {
+      return true;
+    }
+
+    if (visibility === PostVisibility.SELECTED_USERS) {
+      return (post.allowedUsers || []).includes(viewerId);
+    }
+
+    const isFollowing =
+      isFollowingOverride !== undefined
+        ? isFollowingOverride
+        : Boolean(postOwner?.followers?.includes(viewerId));
+
+    if (!isFollowing) return false;
+
+    if (
+      visibility === PostVisibility.EXCLUDED_FOLLOWERS ||
+      (post.hiddenFromFollowers && post.hiddenFromFollowers.length > 0)
+    ) {
+      return !(post.hiddenFromFollowers || []).includes(viewerId);
+    }
+
+    return true;
+  }
+
+  /**
+   * Tüm gönderi alt uçları (beğeni, yorum, kaydetme, paylaşma, detay) için merkezi erişim ve engelleme kontrolü.
+   */
+  private async assertCanAccessPost(postId: string, currentUserId: string): Promise<{ post: Post; postOwner: User | null }> {
     if (!isValidId(postId)) {
       throw new BadRequestException('Invalid post ID format');
     }
@@ -67,46 +159,100 @@ export class PostsService {
       throw new NotFoundException('Post not found');
     }
 
-    const postOwnerId = post.userId;
-
-    if (currentUserId !== postOwnerId) {
+    if (currentUserId === post.userId) {
       const postOwner = await this.userRepository.findOne({
-        where: { id: postOwnerId, deletedAt: IsNull() },
+        where: { id: post.userId, deletedAt: IsNull() },
       });
-      if (!postOwner) {
-        throw new NotFoundException('Post owner not found');
-      }
-      if (postOwner.blockedUsers?.includes(currentUserId)) {
-        throw new ForbiddenException('You are blocked by this user');
-      }
-
-      const currentUser = await this.userRepository.findOne({
-        where: { id: currentUserId, deletedAt: IsNull() },
-      });
-      if (currentUser?.blockedUsers?.includes(postOwnerId)) {
-        throw new ForbiddenException('You have blocked this user');
-      }
-
-      if (post.isHidden) {
-        throw new NotFoundException('Post not found');
-      }
-
-      if (post.isPrivate) {
-        const isFollowing = postOwner.followers?.includes(currentUserId) || false;
-        if (!isFollowing) {
-          throw new ForbiddenException('This post is only visible to followers');
-        }
-        const isHiddenFrom = post.hiddenFromFollowers?.includes(currentUserId) || false;
-        if (isHiddenFrom) {
-          throw new ForbiddenException('This post is not visible to you');
-        }
-      }
+      return { post, postOwner };
     }
 
-    const likeIds: string[] = post.likes || [];
+    const [postOwner, currentUser] = await Promise.all([
+      this.userRepository.findOne({ where: { id: post.userId, deletedAt: IsNull() } }),
+      this.userRepository.findOne({ where: { id: currentUserId, deletedAt: IsNull() } }),
+    ]);
+
+    if (!postOwner) {
+      throw new NotFoundException('Post owner not found');
+    }
+
+    if (postOwner.blockedUsers?.includes(currentUserId)) {
+      throw new ForbiddenException('You are blocked by this user');
+    }
+    if (currentUser?.blockedUsers?.includes(post.userId)) {
+      throw new ForbiddenException('You have blocked this user');
+    }
+
+    if (post.isHidden) {
+      throw new NotFoundException('Post not found');
+    }
+
+    if (!this.canUserViewPost(post, postOwner, currentUserId)) {
+      throw new ForbiddenException('Bu gönderiyi görüntüleme yetkiniz yok.');
+    }
+
+    return { post, postOwner };
+  }
+
+  async create(
+    userId: string,
+    image: string | undefined,
+    caption: string,
+    isPrivate: boolean = false,
+    hiddenFromFollowers: string[] = [],
+    video?: string,
+    visibility?: PostVisibility,
+    allowedUsers: string[] = [],
+  ) {
+    if (!image && !video) {
+      throw new BadRequestException('Either image or video is required');
+    }
+
+    const resolved = this.resolveVisibilityState({
+      visibility,
+      isPrivate,
+      allowedUsers,
+      hiddenFromFollowers,
+    });
+
+    if (
+      resolved.visibility === PostVisibility.SELECTED_USERS &&
+      resolved.allowedUsers.length === 0
+    ) {
+      throw new BadRequestException('Seçili kişiler görünürlüğü için en az bir kişi seçmelisiniz.');
+    }
+
+    const post = this.postRepository.create({
+      userId,
+      image: image || null,
+      video: video || null,
+      caption: caption || '',
+      likes: [],
+      commentCount: 0,
+      isHidden: false,
+      isPrivate: resolved.isPrivate,
+      visibility: resolved.visibility,
+      allowedUsers: resolved.allowedUsers,
+      hiddenFromFollowers: resolved.hiddenFromFollowers,
+    });
+
+    await this.postRepository.save(post);
+    await this.invalidateAuthorAndFollowersFeedCache(userId);
+
+    return {
+      ...post,
+      id: post.id,
+      _id: post.id,
+    };
+  }
+
+  async getLikes(postId: string, currentUserId: string, page: number = 1, limit: number = 20) {
+    const { post } = await this.assertCanAccessPost(postId, currentUserId);
+    const blockedSet = await getMutuallyBlockedUserIds(this.userRepository, currentUserId);
+
+    const visibleLikeIds = (post.likes || []).filter((id) => !blockedSet.has(id));
     const skip = (page - 1) * limit;
     const maxLimit = Math.min(limit, 50);
-    const pagedIds = likeIds.slice(skip, skip + maxLimit);
+    const pagedIds = visibleLikeIds.slice(skip, skip + maxLimit);
 
     if (pagedIds.length === 0) {
       return {
@@ -120,7 +266,7 @@ export class PostsService {
     }
 
     const users = await this.userRepository.find({
-      where: { id: In(pagedIds) },
+      where: { id: In(pagedIds), deletedAt: IsNull() },
       select: ['id', 'fullName', 'avatar'],
     });
 
@@ -144,13 +290,14 @@ export class PostsService {
       pagination: {
         page,
         limit: maxLimit,
-        hasMore: skip + maxLimit < likeIds.length,
+        hasMore: skip + maxLimit < visibleLikeIds.length,
       },
     };
   }
 
-  async getFeed(userId: string, page: number = 1, limit: number = 20) {
-    const cacheKey = `feed:${userId}:${page}:${limit}`;
+  async getFeed(userId: string, page: number = 1, limit: number = 20, city?: string) {
+    const normalizedCity = (city || '').trim().toLowerCase();
+    const cacheKey = `feed:${userId}:${page}:${limit}:${normalizedCity || 'all'}`;
 
     const cached = await this.redisService.get(cacheKey);
     if (cached) {
@@ -162,25 +309,10 @@ export class PostsService {
     });
     if (!user) throw new NotFoundException('User not found');
 
+    const blockedSet = await getMutuallyBlockedUserIds(this.userRepository, userId);
+
     const following = [...(user.following || []), userId];
-    const blockedUsers = user.blockedUsers || [];
-    const followingNotBlocked = following.filter((id) => !blockedUsers.includes(id));
-
-    // Exclude users who have blocked current user
-    let finalFollowing = followingNotBlocked;
-    if (followingNotBlocked.length > 0) {
-      const usersWhoBlockedMe = await this.userRepository
-        .createQueryBuilder('u')
-        .where('u.id IN (:...ids)', { ids: followingNotBlocked })
-        .andWhere(':userId = ANY(u.blockedUsers)', { userId })
-        .andWhere('u.deletedAt IS NULL')
-        .select(['u.id'])
-        .getMany();
-
-      const blockedByUserIds = usersWhoBlockedMe.map((u) => u.id);
-      finalFollowing = followingNotBlocked.filter((id) => !blockedByUserIds.includes(id));
-    }
-
+    let finalFollowing = following.filter((id) => !blockedSet.has(id));
     if (finalFollowing.length === 0) {
       finalFollowing = [userId];
     }
@@ -188,32 +320,40 @@ export class PostsService {
     const skip = (page - 1) * limit;
     const maxLimit = Math.min(limit, 50);
 
-    const posts = await this.postRepository
+    // Takip edilenlerin gönderileri + kullanıcının özellikle allowedUsers içine eklendiği gönderiler
+    const qb = this.postRepository
       .createQueryBuilder('post')
       .where('post.deletedAt IS NULL')
-      .andWhere('post.userId IN (:...following)', { following: finalFollowing })
-      .andWhere('(post.isHidden = false OR post.userId = :userId)', { userId })
+      .andWhere(
+        '(post.userId IN (:...following) OR (post.visibility = :selectedVis AND :userId = ANY(post.allowedUsers)))',
+        {
+          following: finalFollowing,
+          selectedVis: PostVisibility.SELECTED_USERS,
+          userId,
+        },
+      )
+      .andWhere('(post.isHidden = false OR post.userId = :userId)', { userId });
+
+    if (blockedSet.size > 0) {
+      qb.andWhere('post.userId NOT IN (:...blockedIds)', {
+        blockedIds: Array.from(blockedSet),
+      });
+    }
+
+    const posts = await qb
       .orderBy('post.createdAt', 'DESC')
       .skip(skip)
       .take(maxLimit)
       .getMany();
 
     const savedPosts = user.savedPosts || [];
+    const followingSet = new Set(finalFollowing);
 
-    // Filter private posts
     const filteredPosts = posts.filter((post) => {
-      const postOwnerId = post.userId;
-      if (postOwnerId === userId) return true;
-
-      if (post.isPrivate) {
-        const isFollowing = finalFollowing.includes(postOwnerId);
-        const isHiddenFrom = post.hiddenFromFollowers?.includes(userId) || false;
-        return isFollowing && !isHiddenFrom;
-      }
-      return true;
+      if (blockedSet.has(post.userId)) return false;
+      return this.canUserViewPost(post, null, userId, followingSet.has(post.userId));
     });
 
-    // Populate user info for posts
     const authorIds = Array.from(new Set(filteredPosts.map((p) => p.userId)));
     let authorMap = new Map<string, User>();
     if (authorIds.length > 0) {
@@ -245,20 +385,51 @@ export class PostsService {
         commentCount: post.commentCount || 0,
         isLiked: post.likes?.includes(userId) || false,
         isSaved: savedPosts.includes(post.id),
+        visibility: post.visibility,
         createdAt: post.createdAt,
       };
     });
 
-    // Fetch active ads
+    // Bölgesel + Ulusal aktif reklamları şehir filtresiyle getir
     let activeAds: Ad[] = [];
     try {
       const now = new Date();
-      activeAds = await this.adRepository
+      // Süresi veya gösterim kotası dolmuş reklamları otomatik pasife çek
+      await this.adRepository
+        .createQueryBuilder()
+        .update(Ad)
+        .set({ status: AdStatus.EXPIRED })
+        .where('status = :active', { active: AdStatus.ACTIVE })
+        .andWhere(
+          '(endDate < :now OR (maxImpressions > 0 AND impressionCount >= maxImpressions))',
+          { now },
+        )
+        .execute();
+
+      const adQb = this.adRepository
         .createQueryBuilder('ad')
         .where('ad.status = :status', { status: AdStatus.ACTIVE })
         .andWhere('ad.startDate <= :now AND ad.endDate >= :now', { now })
-        .andWhere('(ad.maxImpressions = 0 OR ad.impressionCount < ad.maxImpressions)')
-        .getMany();
+        .andWhere('(ad.maxImpressions = 0 OR ad.impressionCount < ad.maxImpressions)');
+
+      if (city && city.trim()) {
+        const cleanCity = city.split('-')[0].trim();
+        adQb.andWhere(
+          '(ad.scope = :national OR ad.city IS NULL OR ad.city ILIKE :city OR ad.city ILIKE :cleanCity)',
+          {
+            national: AdScope.NATIONAL,
+            city: `%${city.trim()}%`,
+            cleanCity: `%${cleanCity}%`,
+          },
+        );
+      } else {
+        // Şehir bilgisi gelmediyse sadece ulusal reklamları göster (bölgesel reklamlar yanlış şehirde görünmesin)
+        adQb.andWhere('(ad.scope = :national OR ad.city IS NULL)', {
+          national: AdScope.NATIONAL,
+        });
+      }
+
+      activeAds = await adQb.orderBy('ad.createdAt', 'DESC').getMany();
     } catch (error) {
       console.error('Error fetching ads:', error);
     }
@@ -281,13 +452,10 @@ export class PostsService {
           mediaUrl: ad.mediaUrl,
           linkUrl: ad.linkUrl,
           adType: ad.type,
+          scope: ad.scope,
+          city: ad.city,
           createdAt: ad.createdAt,
         });
-
-        this.adRepository.increment({ id: ad.id }, 'impressionCount', 1).catch((err) => {
-          console.error('Error recording ad impression:', err);
-        });
-
         adIndex++;
       }
     }
@@ -301,7 +469,8 @@ export class PostsService {
       },
     };
 
-    await this.redisService.set(cacheKey, JSON.stringify(feedResult), 300);
+    // Reklam kotasının hızla güncellenmesi için kısa cache TTL (60 sn)
+    await this.redisService.set(cacheKey, JSON.stringify(feedResult), 60);
     return feedResult;
   }
 
@@ -316,12 +485,25 @@ export class PostsService {
     }
   }
 
+  async invalidateAuthorAndFollowersFeedCache(authorId: string): Promise<void> {
+    try {
+      await this.invalidateFeedCache(authorId);
+      const author = await this.userRepository.findOne({
+        where: { id: authorId },
+        select: ['id', 'followers'],
+      });
+      const followerIds = (author?.followers || []).slice(0, 200);
+      await Promise.all(followerIds.map((fid) => this.invalidateFeedCache(fid)));
+    } catch (error) {
+      console.error('Error invalidating followers feed cache:', error);
+    }
+  }
+
   async getUserPosts(userId: string, currentUserId?: string, page: number = 1, limit: number = 20) {
     if (!isValidId(userId)) {
       throw new BadRequestException('Invalid user ID format');
     }
 
-    // Tekrarlı sorguları önlemek için postOwner ve currentUser bilgilerini paralel ve tek seferde çek
     const [postOwner, currentUser] = await Promise.all([
       this.userRepository.findOne({
         where: { id: userId, deletedAt: IsNull() },
@@ -362,15 +544,9 @@ export class PostsService {
     let filteredPosts = posts;
     if (currentUserId && currentUserId !== userId) {
       const isFollowing = postOwner?.followers?.includes(currentUserId) || false;
-
-      filteredPosts = posts.filter((post) => {
-        if (post.isPrivate) {
-          if (!isFollowing) return false;
-          const isHiddenFrom = post.hiddenFromFollowers?.includes(currentUserId) || false;
-          return !isHiddenFrom;
-        }
-        return true;
-      });
+      filteredPosts = posts.filter((post) =>
+        this.canUserViewPost(post, postOwner, currentUserId, isFollowing),
+      );
     }
 
     const savedPosts: string[] = currentUserId
@@ -396,6 +572,7 @@ export class PostsService {
         commentCount: post.commentCount || 0,
         isLiked: currentUserId ? post.likes?.includes(currentUserId) || false : false,
         isSaved: currentUserId ? savedPosts.includes(post.id) : false,
+        visibility: post.visibility,
         createdAt: post.createdAt,
       })),
       pagination: {
@@ -407,64 +584,18 @@ export class PostsService {
   }
 
   async getPostById(postId: string, currentUserId: string) {
-    if (!isValidId(postId)) {
-      throw new BadRequestException('Invalid post ID format');
-    }
+    const { post } = await this.assertCanAccessPost(postId, currentUserId);
 
-    const post = await this.postRepository.findOne({
-      where: { id: postId, deletedAt: IsNull() },
-    });
-    if (!post) {
-      throw new NotFoundException('Post not found');
-    }
+    const [currentUser, author] = await Promise.all([
+      this.userRepository.findOne({ where: { id: currentUserId, deletedAt: IsNull() } }),
+      this.userRepository.findOne({
+        where: { id: post.userId },
+        select: ['id', 'fullName', 'avatar'],
+      }),
+    ]);
 
-    const postOwnerId = post.userId;
-
-    if (currentUserId !== postOwnerId) {
-      const postOwner = await this.userRepository.findOne({
-        where: { id: postOwnerId, deletedAt: IsNull() },
-      });
-      if (!postOwner) {
-        throw new NotFoundException('Post owner not found');
-      }
-
-      if (postOwner.blockedUsers?.includes(currentUserId)) {
-        throw new ForbiddenException('You are blocked by this user');
-      }
-
-      const currentUser = await this.userRepository.findOne({
-        where: { id: currentUserId, deletedAt: IsNull() },
-      });
-      if (currentUser?.blockedUsers?.includes(postOwnerId)) {
-        throw new ForbiddenException('You have blocked this user');
-      }
-
-      if (post.isHidden) {
-        throw new NotFoundException('Post not found');
-      }
-
-      if (post.isPrivate) {
-        const isFollowing = postOwner.followers?.includes(currentUserId) || false;
-        if (!isFollowing) {
-          throw new ForbiddenException('This post is only visible to followers');
-        }
-
-        const isHiddenFrom = post.hiddenFromFollowers?.includes(currentUserId) || false;
-        if (isHiddenFrom) {
-          throw new ForbiddenException('This post is not visible to you');
-        }
-      }
-    }
-
-    const currentUser = await this.userRepository.findOne({
-      where: { id: currentUserId, deletedAt: IsNull() },
-    });
     const savedPosts = currentUser?.savedPosts || [];
-
-    const author = await this.userRepository.findOne({
-      where: { id: postOwnerId },
-      select: ['id', 'fullName', 'avatar'],
-    });
+    const isOwner = currentUserId === post.userId;
 
     return {
       id: post.id,
@@ -486,23 +617,15 @@ export class PostsService {
       isSaved: savedPosts.includes(post.id),
       isHidden: post.isHidden || false,
       isPrivate: post.isPrivate || false,
-      hiddenFromFollowers: post.hiddenFromFollowers || [],
+      visibility: post.visibility,
+      allowedUsers: isOwner ? post.allowedUsers || [] : [],
+      hiddenFromFollowers: isOwner ? post.hiddenFromFollowers || [] : [],
       createdAt: post.createdAt,
     };
   }
 
   async like(postId: string, userId: string) {
-    const post = await this.postRepository.findOne({
-      where: { id: postId, deletedAt: IsNull() },
-    });
-    if (!post) throw new NotFoundException('Post not found');
-
-    const postOwner = await this.userRepository.findOne({
-      where: { id: post.userId, deletedAt: IsNull() },
-    });
-    if (postOwner?.blockedUsers?.includes(userId)) {
-      throw new ForbiddenException('You are blocked by this user');
-    }
+    const { post } = await this.assertCanAccessPost(postId, userId);
 
     const isLiked = post.likes?.includes(userId) || false;
     if (!isLiked) {
@@ -533,10 +656,7 @@ export class PostsService {
   }
 
   async unlike(postId: string, userId: string) {
-    const post = await this.postRepository.findOne({
-      where: { id: postId, deletedAt: IsNull() },
-    });
-    if (!post) throw new NotFoundException('Post not found');
+    const { post } = await this.assertCanAccessPost(postId, userId);
 
     const isLiked = post.likes?.includes(userId) || false;
     if (isLiked) {
@@ -547,16 +667,29 @@ export class PostsService {
     return { message: 'Already unliked' };
   }
 
-  async getComments(postId: string, page: number = 1, limit: number = 20) {
+  async getComments(postId: string, currentUserId: string, page: number = 1, limit: number = 20) {
+    await this.assertCanAccessPost(postId, currentUserId);
+    const blockedSet = await getMutuallyBlockedUserIds(this.userRepository, currentUserId);
+
     const skip = (page - 1) * limit;
     const maxLimit = Math.min(limit, 50);
 
-    const comments = await this.commentRepository.find({
-      where: { postId, deletedAt: IsNull() },
-      order: { createdAt: 'DESC' },
-      skip,
-      take: maxLimit,
-    });
+    const qb = this.commentRepository
+      .createQueryBuilder('c')
+      .where('c.postId = :postId', { postId })
+      .andWhere('c.deletedAt IS NULL');
+
+    if (blockedSet.size > 0) {
+      qb.andWhere('c.userId NOT IN (:...blockedIds)', {
+        blockedIds: Array.from(blockedSet),
+      });
+    }
+
+    const comments = await qb
+      .orderBy('c.createdAt', 'DESC')
+      .skip(skip)
+      .take(maxLimit)
+      .getMany();
 
     const userIds = Array.from(new Set(comments.map((c) => c.userId)));
     let userMap = new Map<string, User>();
@@ -595,17 +728,7 @@ export class PostsService {
   }
 
   async addComment(postId: string, userId: string, text: string) {
-    const post = await this.postRepository.findOne({
-      where: { id: postId, deletedAt: IsNull() },
-    });
-    if (!post) throw new NotFoundException('Post not found');
-
-    const postOwner = await this.userRepository.findOne({
-      where: { id: post.userId, deletedAt: IsNull() },
-    });
-    if (postOwner?.blockedUsers?.includes(userId)) {
-      throw new ForbiddenException('You are blocked by this user');
-    }
+    const { post } = await this.assertCanAccessPost(postId, userId);
 
     const comment = this.commentRepository.create({ postId, userId, text });
     await this.commentRepository.save(comment);
@@ -654,10 +777,7 @@ export class PostsService {
   }
 
   async savePost(postId: string, userId: string) {
-    const post = await this.postRepository.findOne({
-      where: { id: postId, deletedAt: IsNull() },
-    });
-    if (!post) throw new NotFoundException('Post not found');
+    await this.assertCanAccessPost(postId, userId);
 
     const user = await this.userRepository.findOne({
       where: { id: userId, deletedAt: IsNull() },
@@ -714,29 +834,23 @@ export class PostsService {
       take: maxLimit,
     });
 
-    const blockedUsers = user.blockedUsers || [];
-    let filteredPosts = posts.filter((p) => !blockedUsers.includes(p.userId));
+    const blockedSet = await getMutuallyBlockedUserIds(this.userRepository, userId);
+    const postOwnerIds = Array.from(new Set(posts.map((p) => p.userId)));
 
-    const postOwnerIds = Array.from(new Set(filteredPosts.map((p) => p.userId)));
     let authorMap = new Map<string, User>();
     if (postOwnerIds.length > 0) {
-      const usersWhoBlockedMe = await this.userRepository
-        .createQueryBuilder('u')
-        .where('u.id IN (:...ids)', { ids: postOwnerIds })
-        .andWhere(':userId = ANY(u.blockedUsers)', { userId })
-        .andWhere('u.deletedAt IS NULL')
-        .select(['u.id'])
-        .getMany();
-
-      const blockedByUserIds = usersWhoBlockedMe.map((u) => u.id);
-      filteredPosts = filteredPosts.filter((p) => !blockedByUserIds.includes(p.userId));
-
       const authors = await this.userRepository.find({
-        where: { id: In(postOwnerIds) },
-        select: ['id', 'fullName', 'avatar'],
+        where: { id: In(postOwnerIds), deletedAt: IsNull() },
+        select: ['id', 'fullName', 'avatar', 'followers'],
       });
       authorMap = new Map(authors.map((a) => [a.id, a]));
     }
+
+    const filteredPosts = posts.filter((post) => {
+      if (blockedSet.has(post.userId)) return false;
+      const owner = authorMap.get(post.userId) || null;
+      return this.canUserViewPost(post, owner, userId);
+    });
 
     const formattedPosts = filteredPosts.map((post) => {
       const author = authorMap.get(post.userId);
@@ -760,7 +874,8 @@ export class PostsService {
         isSaved: true,
         isHidden: post.isHidden || false,
         isPrivate: post.isPrivate || false,
-        hiddenFromFollowers: post.hiddenFromFollowers || [],
+        visibility: post.visibility,
+        hiddenFromFollowers: post.userId === userId ? post.hiddenFromFollowers || [] : [],
         createdAt: post.createdAt,
       };
     });
@@ -792,6 +907,7 @@ export class PostsService {
 
     post.isHidden = true;
     await this.postRepository.save(post);
+    await this.invalidateAuthorAndFollowersFeedCache(userId);
     return { message: 'Post hidden successfully' };
   }
 
@@ -807,6 +923,7 @@ export class PostsService {
 
     post.isHidden = false;
     await this.postRepository.save(post);
+    await this.invalidateAuthorAndFollowersFeedCache(userId);
     return { message: 'Post unhidden successfully' };
   }
 
@@ -822,7 +939,6 @@ export class PostsService {
 
     const deletedAt = new Date();
 
-    // Gönderi, yorumlar ve bildirimleri tek transaction içinde atomik olarak soft-delete yap
     await this.dataSource.transaction(async (manager) => {
       await manager.update(Comment, { postId, deletedAt: IsNull() }, { deletedAt });
       await manager.update(Notification, { postId, deletedAt: IsNull() }, { deletedAt });
@@ -830,14 +946,28 @@ export class PostsService {
       await manager.save(Post, post);
     });
 
-    await this.invalidateFeedCache(userId);
+    // R2 / disk 10 GB kotasından yer açmak için silinen gönderinin medyalarını temizle
+    if (this.storageService) {
+      await Promise.all([
+        this.storageService.deleteStoredMediaByUrl(post.image).catch(() => {}),
+        this.storageService.deleteStoredMediaByUrl(post.video).catch(() => {}),
+      ]);
+    }
+
+    await this.invalidateAuthorAndFollowersFeedCache(userId);
     return { message: 'Post deleted successfully' };
   }
 
   async updateVisibility(
     postId: string,
     userId: string,
-    payload: { isPrivate?: boolean; isHidden?: boolean; hiddenFromFollowers?: string[] },
+    payload: {
+      isPrivate?: boolean;
+      isHidden?: boolean;
+      visibility?: PostVisibility;
+      allowedUsers?: string[];
+      hiddenFromFollowers?: string[];
+    },
   ) {
     const post = await this.postRepository.findOne({
       where: { id: postId, deletedAt: IsNull() },
@@ -848,23 +978,60 @@ export class PostsService {
       throw new ForbiddenException('You can only update your own posts');
     }
 
-    if (typeof payload.isPrivate === 'boolean') post.isPrivate = payload.isPrivate;
-    if (typeof payload.isHidden === 'boolean') post.isHidden = payload.isHidden;
-    if (Array.isArray(payload.hiddenFromFollowers)) post.hiddenFromFollowers = payload.hiddenFromFollowers;
+    if (typeof payload.isHidden === 'boolean') {
+      post.isHidden = payload.isHidden;
+    }
+
+    if (
+      payload.visibility !== undefined ||
+      typeof payload.isPrivate === 'boolean' ||
+      Array.isArray(payload.allowedUsers) ||
+      Array.isArray(payload.hiddenFromFollowers)
+    ) {
+      const resolved = this.resolveVisibilityState({
+        visibility: payload.visibility,
+        isPrivate: typeof payload.isPrivate === 'boolean' ? payload.isPrivate : post.isPrivate,
+        allowedUsers: Array.isArray(payload.allowedUsers) ? payload.allowedUsers : post.allowedUsers,
+        hiddenFromFollowers: Array.isArray(payload.hiddenFromFollowers)
+          ? payload.hiddenFromFollowers
+          : post.hiddenFromFollowers,
+      });
+
+      if (
+        resolved.visibility === PostVisibility.SELECTED_USERS &&
+        resolved.allowedUsers.length === 0
+      ) {
+        throw new BadRequestException('Seçili kişiler görünürlüğü için en az bir kişi seçmelisiniz.');
+      }
+
+      post.visibility = resolved.visibility;
+      post.isPrivate = resolved.isPrivate;
+      post.allowedUsers = resolved.allowedUsers;
+      post.hiddenFromFollowers = resolved.hiddenFromFollowers;
+    }
 
     await this.postRepository.save(post);
-    return { message: 'Visibility updated', update: payload };
+    await this.invalidateAuthorAndFollowersFeedCache(userId);
+
+    return {
+      message: 'Visibility updated',
+      update: {
+        isPrivate: post.isPrivate,
+        isHidden: post.isHidden,
+        visibility: post.visibility,
+        allowedUsers: post.allowedUsers,
+        hiddenFromFollowers: post.hiddenFromFollowers,
+      },
+    };
   }
 
-  async sharePost(postId: string, userId: string, receiverId: string) {
-    const post = await this.postRepository.findOne({
-      where: { id: postId, deletedAt: IsNull() },
-    });
-    if (!post) throw new NotFoundException('Post not found');
+  async sharePost(postId: string, userId: string, _receiverId: string) {
+    const { post } = await this.assertCanAccessPost(postId, userId);
 
     return {
       postId: post.id,
       image: post.image,
+      video: post.video || undefined,
       caption: post.caption,
     };
   }

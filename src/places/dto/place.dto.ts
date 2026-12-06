@@ -1,5 +1,8 @@
 import {
   IsArray,
+  IsBoolean,
+  IsIn,
+  IsInt,
   IsNotEmpty,
   IsNumber,
   IsOptional,
@@ -90,10 +93,26 @@ export class CreatePlaceDto {
   @IsString()
   @MaxLength(50)
   entryFee?: string;
+
+  @IsOptional()
+  @IsIn(['free', 'budget', 'moderate', 'expensive'])
+  priceLevel?: 'free' | 'budget' | 'moderate' | 'expensive';
+
+  @IsOptional()
+  @IsBoolean()
+  isHiddenGem?: boolean;
 }
 
 /**
  * Mekan/keşif yeri güncelleme isteği için doğrulama DTO'su.
  */
 export class UpdatePlaceDto extends CreatePlaceDto {}
+
+export class RatePlaceDto {
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(5)
+  rating: number;
+}
 

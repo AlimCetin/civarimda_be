@@ -12,6 +12,7 @@ export enum ActivityType {
   USER_BANNED = 'user_banned',
   USER_UNBANNED = 'user_unbanned',
   USER_WARNED = 'user_warned',
+  USER_UNLOCKED = 'user_unlocked',
   POST_DELETED = 'post_deleted',
   POST_HIDDEN = 'post_hidden',
   REPORT_RESOLVED = 'report_resolved',

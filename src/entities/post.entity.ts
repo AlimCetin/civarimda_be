@@ -8,6 +8,13 @@ import {
   AfterLoad,
 } from 'typeorm';
 
+export enum PostVisibility {
+  PUBLIC = 'public',
+  FOLLOWERS = 'followers',
+  SELECTED_USERS = 'selected_users',
+  EXCLUDED_FOLLOWERS = 'excluded_followers',
+}
+
 @Entity('posts')
 @Index(['userId', 'createdAt'])
 @Index(['createdAt'])
@@ -39,6 +46,12 @@ export class Post {
   @Column({ type: 'boolean', default: false })
   isPrivate: boolean;
 
+  @Column({ type: 'varchar', length: 30, default: PostVisibility.PUBLIC })
+  visibility: PostVisibility;
+
+  @Column({ type: 'text', array: true, default: '{}' })
+  allowedUsers: string[];
+
   @Column({ type: 'text', array: true, default: '{}' })
   hiddenFromFollowers: string[];
 
@@ -54,7 +67,18 @@ export class Post {
   @AfterLoad()
   populateVirtuals() {
     if (!this.likes) this.likes = [];
+    if (!this.allowedUsers) this.allowedUsers = [];
     if (!this.hiddenFromFollowers) this.hiddenFromFollowers = [];
+    if (!this.visibility) {
+      if (this.isPrivate) {
+        this.visibility =
+          this.hiddenFromFollowers.length > 0
+            ? PostVisibility.EXCLUDED_FOLLOWERS
+            : PostVisibility.FOLLOWERS;
+      } else {
+        this.visibility = PostVisibility.PUBLIC;
+      }
+    }
   }
 
   toObject() {
@@ -63,7 +87,9 @@ export class Post {
       id: this.id,
       _id: this.id,
       likes: this.likes || [],
+      allowedUsers: this.allowedUsers || [],
       hiddenFromFollowers: this.hiddenFromFollowers || [],
+      visibility: this.visibility || (this.isPrivate ? PostVisibility.FOLLOWERS : PostVisibility.PUBLIC),
     };
   }
 }

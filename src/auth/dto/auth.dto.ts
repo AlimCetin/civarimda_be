@@ -1,4 +1,4 @@
-import { IsEmail, IsNotEmpty, MinLength, MaxLength, Matches } from 'class-validator';
+import { IsEmail, IsNotEmpty, IsOptional, IsString, MinLength, MaxLength, Matches } from 'class-validator';
 
 export class RegisterDto {
   @IsEmail({}, { message: 'Email must be a valid email address' })
@@ -20,6 +20,16 @@ export class RegisterDto {
   @MaxLength(50, { message: 'Full name must be at most 50 characters' })
   @Matches(/^[a-zA-ZğüşıöçĞÜŞİÖÇ\s.'-]+$/, { message: 'Ad Soyad yalnızca harf, boşluk ve geçerli karakterler (. -) içerebilir' })
   fullName: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  referralCode?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  deviceId?: string;
 }
 
 export class LoginDto {

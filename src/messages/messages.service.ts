@@ -6,6 +6,7 @@ import { Message } from '../entities/message.entity';
 import { Notification } from '../entities/notification.entity';
 import { User } from '../entities/user.entity';
 import { RedisService } from '../common/redis/redis.service';
+import { getMutuallyBlockedUserIds } from '../common/utils/block.util';
 
 @Injectable()
 export class MessagesService {
@@ -21,6 +22,7 @@ export class MessagesService {
   async getConversations(userId: string, page: number = 1, limit: number = 20) {
     const skip = (page - 1) * limit;
     const maxLimit = Math.min(limit, 50);
+    const blockedSet = await getMutuallyBlockedUserIds(this.userRepository, userId);
 
     const conversations = await this.conversationRepository
       .createQueryBuilder('c')
@@ -31,7 +33,12 @@ export class MessagesService {
       .take(maxLimit)
       .getMany();
 
-    const conversationIds = conversations.map((c) => c.id);
+    const visibleConversations = conversations.filter((conv) => {
+      const others = (conv.participants || []).filter((id) => id !== userId);
+      return others.length > 0 && others.every((id) => !blockedSet.has(id));
+    });
+
+    const conversationIds = visibleConversations.map((c) => c.id);
     const unreadCountsMap: Record<string, number> = {};
 
     if (conversationIds.length > 0) {
@@ -51,7 +58,7 @@ export class MessagesService {
 
     // Collect all participant IDs
     const allParticipantIds = Array.from(
-      new Set(conversations.flatMap((c) => c.participants || []).filter(Boolean)),
+      new Set(visibleConversations.flatMap((c) => c.participants || []).filter(Boolean)),
     );
     let participantMap = new Map<string, User>();
     if (allParticipantIds.length > 0) {
@@ -63,7 +70,7 @@ export class MessagesService {
     }
 
     // Collect lastMessage IDs
-    const lastMessageIds = conversations.map((c) => c.lastMessage).filter(Boolean) as string[];
+    const lastMessageIds = visibleConversations.map((c) => c.lastMessage).filter(Boolean) as string[];
     let messageMap = new Map<string, Message>();
     if (lastMessageIds.length > 0) {
       const messages = await this.messageRepository.find({
@@ -72,7 +79,7 @@ export class MessagesService {
       messageMap = new Map(messages.map((m) => [m.id, m]));
     }
 
-    const filteredConversations = conversations
+    const filteredConversations = visibleConversations
       .map((conv) => {
         const validParticipants = (conv.participants || []).filter((id) => id !== userId);
         const formattedParticipants = validParticipants.map((id) => {
@@ -131,6 +138,12 @@ export class MessagesService {
 
     if (!conversation || !conversation.participants?.includes(userId)) {
       throw new NotFoundException('Conversation not found');
+    }
+
+    const blockedSet = await getMutuallyBlockedUserIds(this.userRepository, userId);
+    const otherParticipants = (conversation.participants || []).filter((id) => id !== userId);
+    if (otherParticipants.some((id) => blockedSet.has(id))) {
+      throw new ForbiddenException('Engellenen kullanıcı ile mesaj geçmişine erişilemez.');
     }
 
     const skip = (page - 1) * limit;
@@ -323,14 +336,17 @@ export class MessagesService {
       return parseInt(cached);
     }
 
+    const blockedSet = await getMutuallyBlockedUserIds(this.userRepository, userId);
     const conversations = await this.conversationRepository
       .createQueryBuilder('c')
       .where(':userId = ANY(c.participants)', { userId })
       .andWhere('c.deletedAt IS NULL')
-      .select(['c.id'])
+      .select(['c.id', 'c.participants'])
       .getMany();
 
-    const conversationIds = conversations.map((c) => c.id);
+    const conversationIds = conversations
+      .filter((c) => (c.participants || []).filter((id) => id !== userId).every((id) => !blockedSet.has(id)))
+      .map((c) => c.id);
     if (conversationIds.length === 0) {
       await this.redisService.set(cacheKey, '0', 60);
       return 0;

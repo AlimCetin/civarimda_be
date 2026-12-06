@@ -158,3 +158,10 @@ export class AddItemCommentDto {
   text: string;
 }
 
+export class RedeemCampaignCodeDto {
+  @IsString()
+  @IsNotEmpty({ message: 'İndirim kodu zorunludur.' })
+  @MaxLength(64)
+  code: string;
+}
+

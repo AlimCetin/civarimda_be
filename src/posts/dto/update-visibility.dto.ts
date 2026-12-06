@@ -1,4 +1,5 @@
-import { IsOptional, IsBoolean, IsArray, IsString, ArrayNotEmpty } from 'class-validator';
+import { IsOptional, IsBoolean, IsArray, IsString, IsEnum } from 'class-validator';
+import { PostVisibility } from '../../entities/post.entity';
 
 export class UpdateVisibilityDto {
   @IsOptional()
@@ -10,9 +11,16 @@ export class UpdateVisibilityDto {
   isHidden?: boolean;
 
   @IsOptional()
+  @IsEnum(PostVisibility)
+  visibility?: PostVisibility;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  allowedUsers?: string[];
+
+  @IsOptional()
   @IsArray()
   @IsString({ each: true })
   hiddenFromFollowers?: string[];
 }
-
-

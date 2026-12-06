@@ -4,36 +4,72 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, In } from 'typeorm';
+import { DataSource, Repository, In } from 'typeorm';
 import { Place } from '../entities/place.entity';
+import { PlaceRating } from '../entities/place-rating.entity';
 import { ItemComment } from '../entities/item-comment.entity';
 import { User } from '../entities/user.entity';
 import { CreatePlaceDto, UpdatePlaceDto } from './dto/place.dto';
 import { applyHaversineGeoFilter } from '../common/utils/geo.util';
+import { getMutuallyBlockedUserIds } from '../common/utils/block.util';
+
+export interface FindPlacesOptions {
+  city?: string;
+  category?: string;
+  lat?: number;
+  lng?: number;
+  radiusKm?: number;
+  priceLevel?: string;
+  hiddenGemOnly?: boolean;
+  minRating?: number;
+  sortBy?: 'distance' | 'rating' | 'newest';
+  currentUserId?: string | null;
+}
 
 @Injectable()
 export class PlacesService {
   constructor(
     @InjectRepository(Place) private placeRepo: Repository<Place>,
+    @InjectRepository(PlaceRating) private ratingRepo: Repository<PlaceRating>,
     @InjectRepository(ItemComment) private commentRepo: Repository<ItemComment>,
     @InjectRepository(User) private userRepo: Repository<User>,
+    private readonly dataSource: DataSource,
   ) {}
 
-  /**
-   * Mekanları listeler. GPS koordinatları (lat, lng) ve yarıçap (radiusKm) verildiğinde
-   * Haversine formülü ile mesafeyi hesaplar, yarıçapa göre filtreler ve en yakından uzağa sıralar.
-   */
-  async findAll(
-    city?: string,
-    category?: string,
-    lat?: number,
-    lng?: number,
-    radiusKm?: number,
-  ): Promise<ReturnType<Place['toObject']>[]> {
+  private formatPlace(
+    place: Place,
+    currentUserId?: string | null,
+    distanceKm?: number | null,
+    userRating?: number | null,
+  ) {
+    const base = place.toObject(distanceKm);
+    const likes = place.likes || [];
+    return {
+      ...base,
+      likeCount: likes.length,
+      isLiked: currentUserId ? likes.includes(currentUserId) : false,
+      userRating: userRating ?? null,
+    };
+  }
+
+  async findAll(options: FindPlacesOptions): Promise<any[]> {
+    const {
+      city,
+      category,
+      lat,
+      lng,
+      radiusKm,
+      priceLevel,
+      hiddenGemOnly,
+      minRating,
+      sortBy,
+      currentUserId,
+    } = options;
+
+    const blockedSet = await getMutuallyBlockedUserIds(this.userRepo, currentUserId);
     const qb = this.placeRepo.createQueryBuilder('p');
     const { hasCoords, hasRadius } = applyHaversineGeoFilter(qb, 'p', lat, lng, radiusKm);
 
-    // Yarıçap belirtilmemişse şehir filtresi uygula
     if (city && city.trim() && !hasRadius) {
       const cleanCity = city.split('-')[0].trim();
       qb.andWhere('(p.city ILIKE :city OR p.city ILIKE :cleanCity)', {
@@ -46,20 +82,72 @@ export class PlacesService {
       qb.andWhere('p.category ILIKE :category', { category: `%${category}%` });
     }
 
-    if (hasCoords) {
-      const rawAndEntities = await qb.getRawAndEntities();
-      return rawAndEntities.entities.map((place, idx) => {
-        const rawDist = rawAndEntities.raw[idx]?.distance;
-        const parsedDist =
-          rawDist !== null && rawDist !== undefined
-            ? Math.round(Number(rawDist) * 10) / 10
-            : null;
-        return place.toObject(parsedDist);
+    if (priceLevel && priceLevel.trim()) {
+      const normalized = priceLevel.trim().toLowerCase();
+      if (normalized === 'affordable') {
+        qb.andWhere('p.priceLevel IN (:...affordableLevels)', {
+          affordableLevels: ['free', 'budget'],
+        });
+      } else if (['free', 'budget', 'moderate', 'expensive'].includes(normalized)) {
+        qb.andWhere('p.priceLevel = :priceLevel', { priceLevel: normalized });
+      }
+    }
+
+    if (hiddenGemOnly) {
+      qb.andWhere('p.isHiddenGem = true');
+    }
+
+    if (minRating !== undefined && Number.isFinite(Number(minRating)) && Number(minRating) > 0) {
+      qb.andWhere('p.averageRating >= :minRating', { minRating: Number(minRating) });
+    }
+
+    if (blockedSet.size > 0) {
+      qb.andWhere('(p.userId IS NULL OR p.userId NOT IN (:...blockedIds))', {
+        blockedIds: Array.from(blockedSet),
       });
     }
 
-    const items = await qb.getMany();
-    return items.map((i) => i.toObject());
+    if (sortBy === 'rating') {
+      qb.orderBy('p.averageRating', 'DESC').addOrderBy('p.ratingCount', 'DESC');
+    } else if (!hasCoords) {
+      qb.orderBy('p.createdAt', 'DESC');
+    }
+
+    let entities: Place[];
+    let distances: Array<number | null> = [];
+
+    if (hasCoords) {
+      const rawAndEntities = await qb.getRawAndEntities();
+      entities = rawAndEntities.entities;
+      distances = rawAndEntities.raw.map((row) => {
+        const rawDist = row?.distance;
+        return rawDist !== null && rawDist !== undefined
+          ? Math.round(Number(rawDist) * 10) / 10
+          : null;
+      });
+    } else {
+      entities = await qb.getMany();
+    }
+
+    let userRatingMap = new Map<string, number>();
+    if (currentUserId && entities.length > 0) {
+      const myRatings = await this.ratingRepo.find({
+        where: {
+          userId: currentUserId,
+          placeId: In(entities.map((e) => e.id)),
+        },
+      });
+      userRatingMap = new Map(myRatings.map((r) => [r.placeId, r.rating]));
+    }
+
+    return entities.map((place, idx) =>
+      this.formatPlace(
+        place,
+        currentUserId,
+        hasCoords ? distances[idx] : null,
+        userRatingMap.get(place.id) ?? null,
+      ),
+    );
   }
 
   async findMyPlaces(userId: string): Promise<any[]> {
@@ -67,13 +155,32 @@ export class PlacesService {
       where: { userId },
       order: { createdAt: 'DESC' },
     });
-    return items.map((i) => i.toObject());
+    return items.map((i) => this.formatPlace(i, userId));
   }
 
-  async findOne(id: string): Promise<any> {
+  async findOne(id: string, currentUserId?: string | null): Promise<any> {
     const item = await this.placeRepo.findOne({ where: { id } });
     if (!item) throw new NotFoundException('Yer/İşletme bulunamadı');
-    return item.toObject();
+    if (currentUserId && item.userId) {
+      const blockedSet = await getMutuallyBlockedUserIds(this.userRepo, currentUserId);
+      if (blockedSet.has(item.userId)) {
+        throw new ForbiddenException('Bu içeriğe erişim yetkiniz yok.');
+      }
+    }
+    const existingRating = currentUserId
+      ? await this.ratingRepo.findOne({ where: { placeId: id, userId: currentUserId } })
+      : null;
+    return this.formatPlace(item, currentUserId, null, existingRating?.rating ?? null);
+  }
+
+  private inferPriceLevel(
+    explicitLevel?: 'free' | 'budget' | 'moderate' | 'expensive',
+    entryFee?: string,
+  ): 'free' | 'budget' | 'moderate' | 'expensive' {
+    if (explicitLevel) return explicitLevel;
+    const fee = (entryFee || '').toLowerCase().trim();
+    if (!fee || fee.includes('ücretsiz') || fee === '0' || fee === '0 tl') return 'free';
+    return 'budget';
   }
 
   async create(userId: string, data: CreatePlaceDto): Promise<ReturnType<Place['toObject']>> {
@@ -89,6 +196,10 @@ export class PlacesService {
       phone: data.phone ?? '',
       workingHours: data.workingHours ?? '',
       entryFee: data.entryFee ?? 'Ücretsiz',
+      priceLevel: this.inferPriceLevel(data.priceLevel, data.entryFee),
+      isHiddenGem: Boolean(data.isHiddenGem),
+      averageRating: 0,
+      ratingCount: 0,
       userId,
       likes: [],
       commentCount: 0,
@@ -108,10 +219,10 @@ export class PlacesService {
     const place = await this.placeRepo.findOne({ where: { id } });
     if (!place) throw new NotFoundException('Yer/İşletme bulunamadı');
 
-    const canEdit = place.userId === userId || ['admin', 'super_admin', 'moderator'].includes(userRole);
+    const canEdit =
+      place.userId === userId || ['admin', 'super_admin', 'moderator'].includes(userRole);
     if (!canEdit) throw new ForbiddenException('Bu yeri düzenleme yetkiniz yok');
 
-    // Yalnızca izin verilen alanları güncelle (mass assignment engeli)
     if (data.name !== undefined) place.name = data.name;
     else if (data.title !== undefined) place.name = data.title;
     if (data.description !== undefined) place.description = data.description;
@@ -126,6 +237,8 @@ export class PlacesService {
     if (data.phone !== undefined) place.phone = data.phone;
     if (data.workingHours !== undefined) place.workingHours = data.workingHours;
     if (data.entryFee !== undefined) place.entryFee = data.entryFee;
+    if (data.priceLevel !== undefined) place.priceLevel = data.priceLevel;
+    if (data.isHiddenGem !== undefined) place.isHiddenGem = Boolean(data.isHiddenGem);
 
     const updated = await this.placeRepo.save(place);
     return updated.toObject();
@@ -135,11 +248,53 @@ export class PlacesService {
     const place = await this.placeRepo.findOne({ where: { id } });
     if (!place) throw new NotFoundException('Yer/İşletme bulunamadı');
 
-    const canDelete = place.userId === userId || ['admin', 'super_admin', 'moderator'].includes(userRole);
+    const canDelete =
+      place.userId === userId || ['admin', 'super_admin', 'moderator'].includes(userRole);
     if (!canDelete) throw new ForbiddenException('Bu yeri silme yetkiniz yok');
 
     await this.placeRepo.delete(id);
     return { success: true };
+  }
+
+  async ratePlace(
+    placeId: string,
+    userId: string,
+    rating: number,
+  ): Promise<{ averageRating: number; ratingCount: number; userRating: number }> {
+    return this.dataSource.transaction(async (manager) => {
+      const place = await manager.findOne(Place, {
+        where: { id: placeId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!place) throw new NotFoundException('Yer/İşletme bulunamadı');
+
+      let existing = await manager.findOne(PlaceRating, {
+        where: { placeId, userId },
+      });
+      if (existing) {
+        existing.rating = rating;
+        await manager.save(PlaceRating, existing);
+      } else {
+        existing = manager.create(PlaceRating, { placeId, userId, rating });
+        await manager.save(PlaceRating, existing);
+      }
+
+      const agg = await manager
+        .createQueryBuilder(PlaceRating, 'r')
+        .select('COALESCE(AVG(r.rating), 0)', 'avg')
+        .addSelect('COUNT(r.id)', 'cnt')
+        .where('r.placeId = :placeId', { placeId })
+        .getRawOne<{ avg: string; cnt: string }>();
+
+      const avg = Math.round(Number(agg?.avg || 0) * 100) / 100;
+      const cnt = Number(agg?.cnt || 0);
+
+      place.averageRating = avg;
+      place.ratingCount = cnt;
+      await manager.save(Place, place);
+
+      return { averageRating: avg, ratingCount: cnt, userRating: rating };
+    });
   }
 
   async toggleLike(id: string, userId: string): Promise<{ liked: boolean; likeCount: number }> {
@@ -163,17 +318,19 @@ export class PlacesService {
     return { liked, likeCount: likes.length };
   }
 
-  async getComments(id: string): Promise<any[]> {
+  async getComments(id: string, currentUserId?: string | null): Promise<any[]> {
+    const blockedSet = await getMutuallyBlockedUserIds(this.userRepo, currentUserId);
     const comments = await this.commentRepo.find({
       where: { itemId: id, itemType: 'place' },
       order: { createdAt: 'DESC' },
     });
 
-    const userIds = [...new Set(comments.map((c) => c.userId))];
+    const visibleComments = comments.filter((c) => !blockedSet.has(c.userId));
+    const userIds = [...new Set(visibleComments.map((c) => c.userId))];
     const users = userIds.length > 0 ? await this.userRepo.findBy({ id: In(userIds) }) : [];
     const userMap = new Map(users.map((u) => [u.id, u]));
 
-    return comments.map((c) => {
+    return visibleComments.map((c) => {
       const u = userMap.get(c.userId);
       return {
         id: c.id,

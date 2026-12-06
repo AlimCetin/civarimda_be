@@ -26,8 +26,8 @@ export class UsersController {
   }
 
   @Get('search')
-  async search(@Query('q') query: string) {
-    return this.usersService.search(query);
+  async search(@Query('q') query: string, @CurrentUser() user: User) {
+    return this.usersService.search(query, user.id);
   }
 
   @Get('blocked/list')

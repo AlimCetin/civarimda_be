@@ -3,7 +3,9 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { AdminController } from './admin.controller';
 import { AdminService } from './admin.service';
 import { User } from '../entities/user.entity';
+import { UserCredentials } from '../entities/user-credentials.entity';
 import { ActivityLog } from '../entities/activity-log.entity';
+import { SecurityAuditLog } from '../entities/security-audit-log.entity';
 import { Post } from '../entities/post.entity';
 import { AdminGuard } from '../common/guards/admin.guard';
 import { ModeratorGuard } from '../common/guards/moderator.guard';
@@ -12,7 +14,9 @@ import { ModeratorGuard } from '../common/guards/moderator.guard';
   imports: [
     TypeOrmModule.forFeature([
       User,
+      UserCredentials,
       ActivityLog,
+      SecurityAuditLog,
       Post,
     ]),
   ],

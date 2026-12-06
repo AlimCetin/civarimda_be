@@ -47,6 +47,16 @@ export class CreateNewsDto {
   imageUrl?: string | null;
 
   @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  sourceUrl?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(150)
+  sourceName?: string | null;
+
+  @IsOptional()
   @IsBoolean()
   isPinned?: boolean;
 
@@ -58,6 +68,7 @@ export class CreateNewsDto {
   @IsDateString()
   expiresAt?: string | null;
 }
+
 
 /**
  * Bölgesel haber ve önemli duyuru güncelleme DTO'su.
@@ -99,6 +110,16 @@ export class UpdateNewsDto {
   imageUrl?: string | null;
 
   @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  sourceUrl?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(150)
+  sourceName?: string | null;
+
+  @IsOptional()
   @IsBoolean()
   isPinned?: boolean;
 
@@ -111,3 +132,36 @@ export class UpdateNewsDto {
   expiresAt?: string | null;
 }
 
+
+
+export class CreateNewsSourceDto {
+  @IsString()
+  @IsNotEmpty({ message: 'Kaynak adı zorunludur.' })
+  @MaxLength(150)
+  name: string;
+
+  @IsString()
+  @IsNotEmpty({ message: 'RSS URL adresi zorunludur.' })
+  @MaxLength(1000)
+  feedUrl: string;
+
+  @IsOptional()
+  @IsEnum(NewsScope)
+  scope?: NewsScope;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  city?: string | null;
+
+  @IsOptional()
+  @IsEnum(NewsCategory)
+  category?: NewsCategory;
+}
+
+export class ScrapeNewsDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  city?: string;
+}

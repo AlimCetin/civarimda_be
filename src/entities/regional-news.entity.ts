@@ -21,6 +21,7 @@ export enum NewsScope {
 @Entity('regional_news')
 @Index(['isActive', 'scope', 'city'])
 @Index(['isPinned', 'createdAt'])
+@Index(['externalHash'])
 export class RegionalNews {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -46,6 +47,21 @@ export class RegionalNews {
   @Column({ type: 'varchar', length: 500, nullable: true, default: null })
   imageUrl: string | null;
 
+  @Column({ type: 'varchar', length: 1000, nullable: true, default: null })
+  sourceUrl: string | null;
+
+  @Column({ type: 'varchar', length: 150, nullable: true, default: null })
+  sourceName: string | null;
+
+  @Column({ type: 'varchar', length: 64, nullable: true, default: null })
+  externalHash: string | null;
+
+  @Column({ type: 'boolean', default: false })
+  isAutoFetched: boolean;
+
+  @Column({ type: 'timestamp with time zone', nullable: true, default: null })
+  publishedAt: Date | null;
+
   @Column({ type: 'boolean', default: false })
   isPinned: boolean;
 
@@ -64,4 +80,3 @@ export class RegionalNews {
   @UpdateDateColumn({ type: 'timestamp with time zone' })
   updatedAt: Date;
 }
-

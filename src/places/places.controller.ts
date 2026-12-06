@@ -11,10 +11,11 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../guards/jwt.guard';
+import { OptionalJwtAuthGuard } from '../guards/optional-jwt.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { User } from '../entities/user.entity';
 import { PlacesService } from './places.service';
-import { CreatePlaceDto, UpdatePlaceDto } from './dto/place.dto';
+import { CreatePlaceDto, RatePlaceDto, UpdatePlaceDto } from './dto/place.dto';
 import { AddItemCommentDto } from '../campaigns/dto/campaign.dto';
 
 @Controller('places')
@@ -22,14 +23,31 @@ export class PlacesController {
   constructor(private placesService: PlacesService) {}
 
   @Get()
+  @UseGuards(OptionalJwtAuthGuard)
   async findAll(
+    @CurrentUser() user: User | null,
     @Query('city') city?: string,
     @Query('category') category?: string,
     @Query('lat') lat?: number,
     @Query('lng') lng?: number,
     @Query('radius') radius?: number,
+    @Query('priceLevel') priceLevel?: string,
+    @Query('hiddenGemOnly') hiddenGemOnly?: string,
+    @Query('minRating') minRating?: number,
+    @Query('sortBy') sortBy?: 'distance' | 'rating' | 'newest',
   ) {
-    return this.placesService.findAll(city, category, lat, lng, radius);
+    return this.placesService.findAll({
+      city,
+      category,
+      lat,
+      lng,
+      radiusKm: radius,
+      priceLevel,
+      hiddenGemOnly: hiddenGemOnly === 'true',
+      minRating,
+      sortBy,
+      currentUserId: user?.id,
+    });
   }
 
   @Get('me')
@@ -39,8 +57,9 @@ export class PlacesController {
   }
 
   @Get(':id')
-  async findOne(@Param('id') id: string) {
-    return this.placesService.findOne(id);
+  @UseGuards(OptionalJwtAuthGuard)
+  async findOne(@Param('id') id: string, @CurrentUser() user: User | null) {
+    return this.placesService.findOne(id, user?.id);
   }
 
   @Post()
@@ -73,9 +92,20 @@ export class PlacesController {
     return this.placesService.toggleLike(id, user.id);
   }
 
+  @Post(':id/rate')
+  @UseGuards(JwtAuthGuard)
+  async ratePlace(
+    @Param('id') id: string,
+    @Body() dto: RatePlaceDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.placesService.ratePlace(id, user.id, dto.rating);
+  }
+
   @Get(':id/comments')
-  async getComments(@Param('id') id: string) {
-    return this.placesService.getComments(id);
+  @UseGuards(OptionalJwtAuthGuard)
+  async getComments(@Param('id') id: string, @CurrentUser() user: User | null) {
+    return this.placesService.getComments(id, user?.id);
   }
 
   @Post(':id/comments')

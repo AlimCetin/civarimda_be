@@ -19,11 +19,44 @@ import { CurrentUser } from '../common/decorators/user.decorator';
 import { User } from '../entities/user.entity';
 import { NewsCategory, NewsScope } from '../entities/regional-news.entity';
 import { NewsService } from './news.service';
-import { CreateNewsDto, UpdateNewsDto } from './dto/news.dto';
+import { NewsScraperService } from './news-scraper.service';
+import {
+  CreateNewsDto,
+  CreateNewsSourceDto,
+  ScrapeNewsDto,
+  UpdateNewsDto,
+} from './dto/news.dto';
 
 @Controller('news')
 export class NewsController {
-  constructor(private readonly newsService: NewsService) {}
+  constructor(
+    private readonly newsService: NewsService,
+    private readonly scraperService: NewsScraperService,
+  ) {}
+
+  @Get('sources')
+  @UseGuards(JwtAuthGuard, ModeratorGuard)
+  async listSources() {
+    return this.scraperService.listSources();
+  }
+
+  @Post('sources')
+  @UseGuards(JwtAuthGuard, ModeratorGuard)
+  async createSource(@Body() dto: CreateNewsSourceDto) {
+    return this.scraperService.createSource(dto);
+  }
+
+  @Delete('sources/:id')
+  @UseGuards(JwtAuthGuard, ModeratorGuard)
+  async deleteSource(@Param('id', ParseUUIDPipe) id: string) {
+    return this.scraperService.deleteSource(id);
+  }
+
+  @Post('scrape-now')
+  @UseGuards(JwtAuthGuard, ModeratorGuard)
+  async scrapeNow(@Body() dto: ScrapeNewsDto) {
+    return this.scraperService.scrapeAllNow(dto?.city);
+  }
 
   @Get()
   async findAll(
@@ -61,4 +94,3 @@ export class NewsController {
     return this.newsService.remove(id);
   }
 }
-

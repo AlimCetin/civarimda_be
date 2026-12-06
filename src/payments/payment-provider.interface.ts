@@ -6,6 +6,14 @@ export interface PaymentCheckoutRequest {
   amount: number;
   currency: string;
   callbackUrl?: string;
+  buyer?: {
+    fullName: string;
+    email: string;
+    phone: string;
+    city: string;
+    address: string;
+    ip: string;
+  };
 }
 
 export interface PaymentCheckoutResult {
@@ -27,4 +35,3 @@ export interface IPaymentProvider {
   initiateCheckout(req: PaymentCheckoutRequest): Promise<PaymentCheckoutResult>;
   verifyWebhookSignature(payload: PaymentWebhookPayload, signature: string): boolean;
 }
-

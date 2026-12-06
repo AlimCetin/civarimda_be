@@ -15,6 +15,12 @@ services:
         sync: false
       - key: PORT
         value: 3000
+      - key: THROTTLE_TTL
+        value: 60000
+      - key: THROTTLE_LIMIT
+        value: 100
+      - key: APP_PUBLIC_URL
+        value: "https://civarimda.com.tr"
       - key: CORS_ORIGIN
-        value: "*"
-    healthCheckPath: /health
+        value: "https://civarimda.com.tr,https://www.civarimda.com.tr,https://admin.civarimda.com.tr,https://civarimda.onrender.com"
+    healthCheckPath: /api/health

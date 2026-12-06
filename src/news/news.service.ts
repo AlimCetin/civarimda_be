@@ -7,12 +7,14 @@ import {
   RegionalNews,
 } from '../entities/regional-news.entity';
 import { CreateNewsDto, UpdateNewsDto } from './dto/news.dto';
+import { NewsScraperService } from './news-scraper.service';
 
 @Injectable()
 export class NewsService {
   constructor(
     @InjectRepository(RegionalNews)
     private readonly newsRepo: Repository<RegionalNews>,
+    private readonly scraperService: NewsScraperService,
   ) {}
 
   async findAll(
@@ -23,6 +25,11 @@ export class NewsService {
     limit: number = 20,
     includeInactive: boolean = false,
   ) {
+    // Kullanıcı belirli bir şehri açtığında güncel otomatik haber yoksa web'den arka planda tara
+    if (city && city.trim() && !includeInactive) {
+      void this.scraperService.ensureCityNewsFresh(city);
+    }
+
     const safeLimit = Math.min(Math.max(limit, 1), 50);
     const skip = (Math.max(page, 1) - 1) * safeLimit;
     const now = new Date();
@@ -46,7 +53,6 @@ export class NewsService {
 
     if (city && city.trim()) {
       const cleanCity = city.split('-')[0].trim();
-      // Şehir filtresi verildiğinde hem o şehrin bölgesel haberlerini hem de ulusal duyuruları getir
       qb.andWhere(
         '(n.scope = :nationalScope OR n.city ILIKE :city OR n.city ILIKE :cleanCity)',
         {
@@ -92,6 +98,9 @@ export class NewsService {
       scope: dto.scope ?? NewsScope.REGIONAL,
       city: dto.scope === NewsScope.NATIONAL ? null : (dto.city ?? null),
       imageUrl: dto.imageUrl ?? null,
+      sourceUrl: dto.sourceUrl ?? null,
+      sourceName: dto.sourceName ?? null,
+      isAutoFetched: false,
       isPinned: dto.isPinned ?? false,
       isActive: dto.isActive ?? true,
       publishedBy: publisherId,
@@ -127,4 +136,3 @@ export class NewsService {
     return { success: true };
   }
 }
-

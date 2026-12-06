@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   ParseUUIDPipe,
@@ -85,6 +86,11 @@ export class OtaUpdatesController {
     return this.otaService.getManifest(id);
   }
 
+  @Post('ota/:id/confirm-download')
+  async confirmDownload(@Param('id', ParseUUIDPipe) id: string) {
+    return this.otaService.confirmDownload(id);
+  }
+
   @Get('admin/ota')
   @UseGuards(JwtAuthGuard, AdminGuard)
   async findAllAdmin() {
@@ -115,6 +121,12 @@ export class OtaUpdatesController {
   @UseGuards(JwtAuthGuard, AdminGuard)
   async rollbackRelease(@Param('id', ParseUUIDPipe) id: string) {
     return this.otaService.rollbackRelease(id);
+  }
+
+  @Delete('admin/ota/:id')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async deleteRelease(@Param('id', ParseUUIDPipe) id: string) {
+    return this.otaService.deleteRelease(id);
   }
 }
 

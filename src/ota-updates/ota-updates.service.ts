@@ -146,8 +146,6 @@ export class OtaUpdatesService {
       return { data: null };
     }
 
-    await this.otaRepo.increment({ id: latest.id }, 'downloadCount', 1);
-
     return {
       data: {
         bundleId: latest.id,
@@ -238,6 +236,28 @@ export class OtaUpdatesService {
       disabledId: target.id,
       restoredId: previous?.id || null,
     };
+  }
+
+  async confirmDownload(id: string): Promise<{ success: boolean }> {
+    const release = await this.otaRepo.findOne({ where: { id }, select: ['id'] });
+    if (!release) {
+      throw new NotFoundException('OTA sürümü bulunamadı.');
+    }
+    await this.otaRepo.increment({ id }, 'downloadCount', 1);
+    return { success: true };
+  }
+
+  /**
+   * Eski OTA sürümünü veritabanından ve Cloudflare R2 / diskten silerek 10 GB kotasından yer açar.
+   */
+  async deleteRelease(id: string): Promise<{ success: boolean }> {
+    const release = await this.otaRepo.findOne({ where: { id } });
+    if (!release) {
+      throw new NotFoundException('OTA sürümü bulunamadı.');
+    }
+    await this.storageService.deleteStoredMediaByUrl(release.bundleUrl).catch(() => {});
+    await this.otaRepo.delete({ id });
+    return { success: true };
   }
 }
 

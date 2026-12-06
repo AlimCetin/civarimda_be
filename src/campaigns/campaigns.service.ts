@@ -6,12 +6,14 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository, In } from 'typeorm';
+import * as crypto from 'crypto';
 import { Campaign } from '../entities/campaign.entity';
 import { ClaimedCode } from '../entities/claimed-code.entity';
 import { ItemComment } from '../entities/item-comment.entity';
 import { User } from '../entities/user.entity';
 import { CreateCampaignDto, UpdateCampaignDto } from './dto/campaign.dto';
 import { applyHaversineGeoFilter } from '../common/utils/geo.util';
+import { getMutuallyBlockedUserIds } from '../common/utils/block.util';
 
 @Injectable()
 export class CampaignsService {
@@ -27,21 +29,43 @@ export class CampaignsService {
    * Kampanyaları listeler. GPS koordinatları (lat, lng) ve yarıçap (radiusKm) verildiğinde
    * Haversine formülü ile mesafeyi hesaplar, yarıçapa göre filtreler ve en yakından uzağa sıralar.
    */
+  private formatCampaign(campaign: Campaign, currentUserId?: string | null, distanceKm?: number | null) {
+    const base = campaign.toObject(distanceKm);
+    const likes = campaign.likes || [];
+    return {
+      ...base,
+      likeCount: likes.length,
+      isLiked: currentUserId ? likes.includes(currentUserId) : false,
+    };
+  }
+
   async findAll(
     city?: string,
     lat?: number,
     lng?: number,
     radiusKm?: number,
-  ): Promise<ReturnType<Campaign['toObject']>[]> {
+    currentUserId?: string | null,
+    includeExpired: boolean = false,
+  ): Promise<any[]> {
+    const blockedSet = await getMutuallyBlockedUserIds(this.userRepo, currentUserId);
     const qb = this.campaignRepo.createQueryBuilder('c');
     const { hasCoords, hasRadius } = applyHaversineGeoFilter(qb, 'c', lat, lng, radiusKm);
 
-    // Yarıçap belirtilmemişse şehir filtresi uygula (andWhere ile mevcut koşulları ezme)
+    if (!includeExpired) {
+      qb.andWhere('(c.endDate IS NULL OR c.endDate >= :now)', { now: new Date() });
+    }
+
     if (city && city.trim() && !hasRadius) {
       const cleanCity = city.split('-')[0].trim();
       qb.andWhere('(c.city ILIKE :city OR c.city ILIKE :cleanCity)', {
         city: `%${city}%`,
         cleanCity: `%${cleanCity}%`,
+      });
+    }
+
+    if (blockedSet.size > 0) {
+      qb.andWhere('(c.userId IS NULL OR c.userId NOT IN (:...blockedIds))', {
+        blockedIds: Array.from(blockedSet),
       });
     }
 
@@ -53,12 +77,12 @@ export class CampaignsService {
           rawDist !== null && rawDist !== undefined
             ? Math.round(Number(rawDist) * 10) / 10
             : null;
-        return campaign.toObject(parsedDist);
+        return this.formatCampaign(campaign, currentUserId, parsedDist);
       });
     }
 
     const items = await qb.getMany();
-    return items.map((i) => i.toObject());
+    return items.map((i) => this.formatCampaign(i, currentUserId));
   }
 
   async findMyCampaigns(userId: string): Promise<any[]> {
@@ -66,16 +90,36 @@ export class CampaignsService {
       where: { userId },
       order: { createdAt: 'DESC' },
     });
-    return items.map((i) => i.toObject());
+    return items.map((i) => this.formatCampaign(i, userId));
   }
 
-  async findOne(id: string): Promise<any> {
+  async findOne(id: string, currentUserId?: string | null): Promise<any> {
     const item = await this.campaignRepo.findOne({ where: { id } });
     if (!item) throw new NotFoundException('Kampanya bulunamadı');
-    return item.toObject();
+    if (currentUserId && item.userId) {
+      const blockedSet = await getMutuallyBlockedUserIds(this.userRepo, currentUserId);
+      if (blockedSet.has(item.userId)) {
+        throw new ForbiddenException('Bu içeriğe erişim yetkiniz yok.');
+      }
+    }
+    return this.formatCampaign(item, currentUserId);
   }
 
-  async create(userId: string, data: CreateCampaignDto): Promise<ReturnType<Campaign['toObject']>> {
+  async create(
+    userId: string,
+    data: CreateCampaignDto,
+    userRole?: string,
+  ): Promise<ReturnType<Campaign['toObject']>> {
+    const isPrivileged = ['admin', 'super_admin', 'moderator'].includes(userRole || '');
+    if (!isPrivileged) {
+      const owner = await this.userRepo.findOne({ where: { id: userId } });
+      if (!owner || !owner.isBusiness || !owner.businessName) {
+        throw new ForbiddenException(
+          'İndirim kampanyası yayınlayabilmek için önce işletme profilinizi tamamlamalısınız.',
+        );
+      }
+    }
+
     const campaign = this.campaignRepo.create({
       title: data.title,
       description: data.description ?? '',
@@ -139,8 +183,7 @@ export class CampaignsService {
     return { success: true };
   }
 
-  async claimCode(id: string, userId: string): Promise<{ code: string }> {
-    // Eşzamanlı kupon taleplerinin maxClaims kotasını aşmaması için pessimistic lock ile transaction kullan
+  async claimCode(id: string, userId: string): Promise<{ code: string; isRedeemed?: boolean }> {
     return this.dataSource.transaction(async (manager) => {
       const campaign = await manager.findOne(Campaign, {
         where: { id },
@@ -148,32 +191,146 @@ export class CampaignsService {
       });
       if (!campaign) throw new NotFoundException('Kampanya bulunamadı');
 
+      if (!campaign.hasCode) {
+        throw new BadRequestException('Bu kampanya için indirim kodu tanımlı değil.');
+      }
+
+      const now = new Date();
+      if (campaign.startDate && new Date(campaign.startDate) > now) {
+        throw new BadRequestException('Bu kampanya henüz başlamamıştır.');
+      }
+      if (campaign.endDate && new Date(campaign.endDate) < now) {
+        throw new BadRequestException('Bu kampanyanın süresi dolmuştur.');
+      }
+
       const existing = await manager.findOne(ClaimedCode, {
         where: { campaignId: id, userId },
       });
       if (existing) {
-        return { code: existing.code };
+        return { code: existing.code, isRedeemed: existing.isRedeemed };
       }
 
       if (campaign.maxClaims && campaign.currentClaims >= campaign.maxClaims) {
         throw new BadRequestException('Bu kampanyanın kupon kotası dolmuştur.');
       }
 
-      const randomNum = Math.floor(10000 + Math.random() * 90000);
-      const codeStr = `CIVAR-${randomNum}`;
+      // Çakışma (collision) korumalı kriptografik indirim kodu üretimi
+      let codeStr = '';
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const candidate = `CIVAR-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+        const collision = await manager.findOne(ClaimedCode, { where: { code: candidate } });
+        if (!collision) {
+          codeStr = candidate;
+          break;
+        }
+      }
+      if (!codeStr) {
+        codeStr = `CIVAR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      }
 
       const newCode = manager.create(ClaimedCode, {
         campaignId: id,
         userId,
         code: codeStr,
+        isRedeemed: false,
       });
       await manager.save(ClaimedCode, newCode);
 
       campaign.currentClaims = (campaign.currentClaims || 0) + 1;
       await manager.save(Campaign, campaign);
 
-      return { code: codeStr };
+      return { code: codeStr, isRedeemed: false };
     });
+  }
+
+  /**
+   * İşletme sahibinin müşteriden gelen `CIVAR-XXXXXX` indirim kodunu doğrulayıp "kullanıldı" olarak işaretlemesi.
+   */
+  async redeemCode(rawCode: string, businessUserId: string, userRole: string) {
+    const normalizedCode = (rawCode || '').trim().toUpperCase();
+    if (!normalizedCode) {
+      throw new BadRequestException('Geçerli bir indirim kodu girin.');
+    }
+
+    return this.dataSource.transaction(async (manager) => {
+      const claimed = await manager.findOne(ClaimedCode, {
+        where: { code: normalizedCode },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!claimed) {
+        throw new NotFoundException('İndirim kodu bulunamadı.');
+      }
+
+      const campaign = await manager.findOne(Campaign, {
+        where: { id: claimed.campaignId },
+      });
+      if (!campaign) {
+        throw new NotFoundException('İlgili kampanya bulunamadı.');
+      }
+
+      const isAuthorized =
+        campaign.userId === businessUserId ||
+        ['admin', 'super_admin', 'moderator'].includes(userRole);
+      if (!isAuthorized) {
+        throw new ForbiddenException('Bu indirim kodunu yalnızca ilgili işletme sahibi doğrulayabilir.');
+      }
+
+      if (claimed.isRedeemed) {
+        throw new BadRequestException('Bu indirim kodu daha önce kullanılmış.');
+      }
+
+      if (campaign.endDate && new Date(campaign.endDate) < new Date()) {
+        throw new BadRequestException('Bu kampanyanın kullanım süresi dolmuştur.');
+      }
+
+      claimed.isRedeemed = true;
+      claimed.redeemedAt = new Date();
+      claimed.redeemedBy = businessUserId;
+      await manager.save(ClaimedCode, claimed);
+
+      const customer = await manager.findOne(User, {
+        where: { id: claimed.userId },
+        select: ['id', 'fullName'],
+      });
+
+      return {
+        success: true,
+        code: claimed.code,
+        redeemedAt: claimed.redeemedAt,
+        campaignTitle: campaign.title,
+        discountRate: campaign.discountRate,
+        customerName: customer?.fullName || 'Kullanıcı',
+      };
+    });
+  }
+
+  async getCampaignCodes(campaignId: string, userId: string, userRole: string) {
+    const campaign = await this.campaignRepo.findOne({ where: { id: campaignId } });
+    if (!campaign) throw new NotFoundException('Kampanya bulunamadı.');
+
+    const canView =
+      campaign.userId === userId || ['admin', 'super_admin', 'moderator'].includes(userRole);
+    if (!canView) {
+      throw new ForbiddenException('Bu kampanyanın kodlarını görüntüleme yetkiniz yok.');
+    }
+
+    const codes = await this.codeRepo.find({
+      where: { campaignId },
+      order: { createdAt: 'DESC' },
+    });
+
+    const userIds = Array.from(new Set(codes.map((c) => c.userId)));
+    const users = userIds.length > 0 ? await this.userRepo.findBy({ id: In(userIds) }) : [];
+    const userMap = new Map(users.map((u) => [u.id, u]));
+
+    return codes.map((c) => ({
+      id: c.id,
+      code: c.code,
+      isRedeemed: c.isRedeemed,
+      redeemedAt: c.redeemedAt,
+      createdAt: c.createdAt,
+      customerName: userMap.get(c.userId)?.fullName || 'Kullanıcı',
+    }));
   }
 
   async getMyCodes(userId: string): Promise<any[]> {
@@ -213,17 +370,19 @@ export class CampaignsService {
     return { liked, likeCount: likes.length };
   }
 
-  async getComments(id: string): Promise<any[]> {
+  async getComments(id: string, currentUserId?: string | null): Promise<any[]> {
+    const blockedSet = await getMutuallyBlockedUserIds(this.userRepo, currentUserId);
     const comments = await this.commentRepo.find({
       where: { itemId: id, itemType: 'campaign' },
       order: { createdAt: 'DESC' },
     });
 
-    const userIds = [...new Set(comments.map((c) => c.userId))];
+    const visibleComments = comments.filter((c) => !blockedSet.has(c.userId));
+    const userIds = [...new Set(visibleComments.map((c) => c.userId))];
     const users = userIds.length > 0 ? await this.userRepo.findBy({ id: In(userIds) }) : [];
     const userMap = new Map(users.map((u) => [u.id, u]));
 
-    return comments.map((c) => {
+    return visibleComments.map((c) => {
       const u = userMap.get(c.userId);
       return {
         id: c.id,

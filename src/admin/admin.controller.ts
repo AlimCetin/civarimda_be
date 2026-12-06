@@ -20,6 +20,7 @@ import { AdminService } from './admin.service';
 import { BanUserDto } from './dto/ban-user.dto';
 import { ChangeRoleDto } from './dto/change-role.dto';
 import { ActivityType } from '../entities/activity-log.entity';
+import { SecurityEventType } from '../entities/security-audit-log.entity';
 import { StorageService } from '../common/storage/storage.service';
 
 @Controller('admin')
@@ -32,7 +33,13 @@ export class AdminController {
   @Get('storage-quota')
   @UseGuards(JwtAuthGuard, AdminGuard)
   async getStorageQuota() {
-    return this.storageService.getQuotaStatus();
+    return this.storageService.getQuotaStatus(false);
+  }
+
+  @Post('storage-quota/sync')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async syncStorageQuota() {
+    return this.storageService.getQuotaStatus(true);
   }
 
   @Get('dashboard')
@@ -76,6 +83,12 @@ export class AdminController {
     return this.adminService.unbanUser(id, admin.id);
   }
 
+  @Post('users/:id/unlock')
+  @UseGuards(JwtAuthGuard, ModeratorGuard)
+  async unlockUser(@Param('id') id: string, @CurrentUser() admin: User) {
+    return this.adminService.unlockUser(id, admin.id);
+  }
+
   @Post('users/:id/warn')
   @UseGuards(JwtAuthGuard, ModeratorGuard)
   async warnUser(
@@ -115,6 +128,18 @@ export class AdminController {
     @Query('activityType') activityType?: ActivityType,
   ) {
     return this.adminService.getActivityLogs(page, limit, adminId, activityType);
+  }
+
+  @Get('security-logs')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async getSecurityLogs(
+    @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number = 1,
+    @Query('limit', new DefaultValuePipe(30), ParseIntPipe) limit: number = 30,
+    @Query('eventType') eventType?: SecurityEventType,
+    @Query('email') email?: string,
+    @Query('ipAddress') ipAddress?: string,
+  ) {
+    return this.adminService.getSecurityLogs(page, limit, eventType, email, ipAddress);
   }
 }
 

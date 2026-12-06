@@ -1,32 +1,42 @@
-import { Controller, Post, Body, Get, UseGuards, Put } from '@nestjs/common';
+import { Controller, Post, Body, Get, UseGuards, Put, Req } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
-import { AuthService } from './auth.service';
+import type { Request } from 'express';
+import { AuthRequestContext, AuthService } from './auth.service';
 import { RegisterDto, LoginDto, RefreshTokenDto } from './dto/auth.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
 import { JwtAuthGuard } from '../guards/jwt.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { User } from '../entities/user.entity';
 
+function extractAuthContext(req: Request): AuthRequestContext {
+  const forwarded = req.headers['x-forwarded-for'];
+  const forwardedIp = Array.isArray(forwarded) ? forwarded[0] : forwarded?.split(',')[0];
+  return {
+    ip: (forwardedIp || req.ip || req.socket?.remoteAddress || null)?.toString().trim() || null,
+    userAgent: (req.headers['user-agent'] || null)?.toString() || null,
+  };
+}
+
 @Controller('auth')
 export class AuthController {
   constructor(private authService: AuthService) {}
 
   @Post('register')
-  @Throttle({ default: { limit: 5, ttl: 60000 } }) // 5 requests per minute
-  async register(@Body() dto: RegisterDto) {
-    return this.authService.register(dto);
+  @Throttle({ default: { limit: 5, ttl: 60000 } })
+  async register(@Body() dto: RegisterDto, @Req() req: Request) {
+    return this.authService.register(dto, extractAuthContext(req));
   }
 
   @Post('login')
-  @Throttle({ default: { limit: 10, ttl: 60000 } }) // Dakikada en fazla 10 giriş denemesi
-  async login(@Body() dto: LoginDto) {
-    return this.authService.login(dto);
+  @Throttle({ default: { limit: 8, ttl: 60000 } }) // Dakikada IP başına en fazla 8 giriş denemesi
+  async login(@Body() dto: LoginDto, @Req() req: Request) {
+    return this.authService.login(dto, extractAuthContext(req));
   }
 
   @Post('refresh')
-  @Throttle({ default: { limit: 10, ttl: 60000 } }) // 10 requests per minute
-  async refresh(@Body() dto: RefreshTokenDto) {
-    return this.authService.refreshToken(dto);
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  async refresh(@Body() dto: RefreshTokenDto, @Req() req: Request) {
+    return this.authService.refreshToken(dto, extractAuthContext(req));
   }
 
   @Get('me')
@@ -37,14 +47,23 @@ export class AuthController {
 
   @Put('change-password')
   @UseGuards(JwtAuthGuard)
-  @Throttle({ default: { limit: 5, ttl: 60000 } }) // 5 requests per minute
-  async changePassword(@Body() dto: ChangePasswordDto, @CurrentUser() user: User) {
-    return this.authService.changePassword(user.id, dto.currentPassword, dto.newPassword);
+  @Throttle({ default: { limit: 5, ttl: 60000 } })
+  async changePassword(
+    @Body() dto: ChangePasswordDto,
+    @CurrentUser() user: User,
+    @Req() req: Request,
+  ) {
+    return this.authService.changePassword(
+      user.id,
+      dto.currentPassword,
+      dto.newPassword,
+      extractAuthContext(req),
+    );
   }
 
   @Post('logout')
   @UseGuards(JwtAuthGuard)
-  async logout(@CurrentUser() user: User) {
-    return this.authService.logout(user.id);
+  async logout(@CurrentUser() user: User, @Req() req: Request) {
+    return this.authService.logout(user.id, extractAuthContext(req));
   }
 }
