@@ -10,6 +10,7 @@ import { ConfigService } from '@nestjs/config';
 import { DataSource, MoreThan, Repository } from 'typeorm';
 import * as crypto from 'crypto';
 import * as QRCode from 'qrcode';
+import { buildBrandedQrSvg } from './branded-qr.util';
 import { BusinessReferralCode } from '../entities/business-referral-code.entity';
 import {
   ReferralAttribution,
@@ -133,17 +134,13 @@ export class ReferralsService {
     const shareUrl = this.buildShareUrl(record.code);
     const threshold = this.getRewardThreshold();
 
-    const [qrPngDataUrl, qrSvg, rewards] = await Promise.all([
+    const qrSvg = buildBrandedQrSvg(shareUrl, { size: 512, margin: 2 });
+    const [qrPngDataUrl, rewards] = await Promise.all([
       QRCode.toDataURL(shareUrl, {
         width: 512,
         margin: 2,
         errorCorrectionLevel: 'H',
-        color: { dark: '#0f172a', light: '#ffffff' },
-      }),
-      QRCode.toString(shareUrl, {
-        type: 'svg',
-        margin: 2,
-        errorCorrectionLevel: 'H',
+        color: { dark: '#0b1b32', light: '#ffffff' },
       }),
       this.rewardRepo.find({
         where: { businessUserId },
@@ -191,12 +188,7 @@ export class ReferralsService {
     }
 
     const shareUrl = this.buildShareUrl(record.code);
-    const qrSvg = await QRCode.toString(shareUrl, {
-      type: 'svg',
-      margin: 2,
-      width: 340,
-      errorCorrectionLevel: 'H',
-    });
+    const qrSvg = buildBrandedQrSvg(shareUrl, { size: 340, margin: 2 });
 
     const safeBizName = escapeHtml(record.businessName);
     const safeCity = escapeHtml(record.city);

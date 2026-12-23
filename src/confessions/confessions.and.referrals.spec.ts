@@ -1,6 +1,7 @@
 import { validateConfessionContent } from './confession-content-filter.util';
 import { isSafePublicFeedUrl, parseRssOrAtomXml } from '../news/rss-parser.util';
 import { ReferralsService } from '../referrals/referrals.service';
+import { buildBrandedQrSvg } from '../referrals/branded-qr.util';
 import { ReferralAttributionStatus } from '../entities/referral-attribution.entity';
 import { ReferralRewardStatus, ReferralRewardType } from '../entities/referral-reward.entity';
 
@@ -175,6 +176,19 @@ describe('Faz 3: Confessions Filter, RSS Scraper & QR Referral Milestone Engine'
       expect(savedRewards[0].rewardType).toBe(ReferralRewardType.FREE_AD_CREDIT);
       expect(savedRewards[0].status).toBe(ReferralRewardStatus.GRANTED);
       expect(service.buildShareUrl('ESN-KAFE01')).toBe('https://civarimda.com.tr/r/ESN-KAFE01');
+    });
+
+    it('generates grid-aligned branded SVG QR code matching investor deck style', () => {
+      const svg = buildBrandedQrSvg('https://civarimda.com.tr/r/ESN-KAFE01', { size: 340 });
+      expect(svg).toContain('<svg xmlns="http://www.w3.org/2000/svg"');
+      expect(svg).toContain('width="340" height="340"');
+      expect(svg).toContain('shape-rendering="geometricPrecision"');
+      expect(svg).toContain('fill="#0b1b32"');
+      expect(svg).toContain('fill="#ffffff"');
+      expect(svg).toContain('rx="0.22"');
+      expect(svg).toContain('rx="0"');
+      expect(svg).toContain('>Civarımda</text>');
+      expect(svg).not.toContain('stroke=');
     });
   });
 });
