@@ -50,9 +50,21 @@ function createDataSource(): DataSource {
   ];
 
   if (databaseUrl) {
+    // Strip sslmode query param so pg-connection-string does not override rejectUnauthorized: false
+    const cleanUrl = (() => {
+      try {
+        const parsed = new URL(databaseUrl);
+        parsed.searchParams.delete('sslmode');
+        parsed.searchParams.delete('uselibpqcompat');
+        return parsed.toString();
+      } catch {
+        return databaseUrl;
+      }
+    })();
+
     return new DataSource({
       type: 'postgres',
-      url: databaseUrl,
+      url: cleanUrl,
       ssl: sslEnabled ? { rejectUnauthorized: false } : false,
       entities,
       synchronize: false,
