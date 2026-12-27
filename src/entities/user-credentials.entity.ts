@@ -13,6 +13,7 @@ import * as bcrypt from 'bcryptjs';
 @Entity('user_credentials')
 @Index(['userId'], { unique: true })
 @Index(['email'], { unique: true })
+@Index(['googleId'], { unique: true })
 export class UserCredentials {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -23,8 +24,14 @@ export class UserCredentials {
   @Column({ type: 'varchar', length: 255, unique: true })
   email: string;
 
-  @Column({ type: 'varchar', length: 255, select: false })
-  password: string;
+  @Column({ type: 'varchar', length: 255, nullable: true, default: null, select: false })
+  password: string | null;
+
+  @Column({ type: 'varchar', length: 128, nullable: true, default: null, select: false })
+  googleId: string | null;
+
+  @Column({ type: 'varchar', length: 32, default: 'local' })
+  authProvider: string;
 
   @Column({ type: 'varchar', length: 500, nullable: true, default: null, select: false })
   refreshToken: string | null;
@@ -68,6 +75,9 @@ export class UserCredentials {
   }
 
   async comparePassword(candidatePassword: string): Promise<boolean> {
+    if (!this.password) {
+      return false;
+    }
     return bcrypt.compare(candidatePassword, this.password);
   }
 }

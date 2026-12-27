@@ -15,10 +15,11 @@ import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
 import * as bcrypt from 'bcryptjs';
+import { OAuth2Client, TokenPayload } from 'google-auth-library';
 import { User } from '../entities/user.entity';
 import { UserCredentials } from '../entities/user-credentials.entity';
 import { SecurityAuditLog, SecurityEventType } from '../entities/security-audit-log.entity';
-import { RegisterDto, LoginDto, RefreshTokenDto } from './dto/auth.dto';
+import { RegisterDto, LoginDto, RefreshTokenDto, GoogleLoginDto } from './dto/auth.dto';
 import { AppLoggerService } from '../common/logger/logger.service';
 import { RedisService } from '../common/redis/redis.service';
 import { ReferralsService } from '../referrals/referrals.service';
@@ -40,6 +41,8 @@ const TOKEN_VERSION_TTL_SECONDS = 7 * 24 * 60 * 60;
 
 @Injectable()
 export class AuthService {
+  private readonly googleClient = new OAuth2Client();
+
   constructor(
     @InjectRepository(User) private userRepository: Repository<User>,
     @InjectRepository(UserCredentials) private credentialsRepository: Repository<UserCredentials>,
@@ -429,6 +432,224 @@ export class AuthService {
     return { ...tokens, user: this.sanitizeUser(user) };
   }
 
+  private getAllowedGoogleClientIds(): string[] {
+    const single = this.configService.get<string>('GOOGLE_CLIENT_ID', '');
+    const multi = this.configService.get<string>('GOOGLE_CLIENT_IDS', '');
+    return `${single},${multi}`
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  protected async verifyGoogleIdToken(idToken: string, allowedClientIds: string[]): Promise<TokenPayload> {
+    const ticket = await this.googleClient.verifyIdToken({
+      idToken,
+      audience: allowedClientIds,
+    });
+    const payload = ticket.getPayload();
+    if (!payload) {
+      throw new UnauthorizedException('Google kimlik bilgisi doğrulanamadı.');
+    }
+    return payload;
+  }
+
+  async googleLogin(dto: GoogleLoginDto, ctx?: AuthRequestContext) {
+    const allowedClientIds = this.getAllowedGoogleClientIds();
+    if (allowedClientIds.length === 0) {
+      throw new BadRequestException('Google ile giriş sunucuda yapılandırılmamış.');
+    }
+
+    const clientIp = this.sanitizeIp(ctx?.ip);
+    const now = new Date();
+
+    if (clientIp) {
+      const ipLockTtl = await this.redisService.ttl(`auth:ip_lock:${clientIp}`);
+      if (ipLockTtl > 0) {
+        const waitMinutes = Math.max(1, Math.ceil(ipLockTtl / 60));
+        await this.recordSecurityEvent({
+          eventType: SecurityEventType.IP_RATE_LIMITED,
+          ctx,
+          reason: `Kilitli IP adresinden Google giriş denemesi (${waitMinutes} dk kaldı)`,
+        });
+        throw new HttpException(
+          `Çok fazla başarısız giriş denemesi tespit edildi. Lütfen ${waitMinutes} dakika sonra tekrar deneyin.`,
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+    }
+
+    let payload: TokenPayload;
+    try {
+      payload = await this.verifyGoogleIdToken(dto.idToken, allowedClientIds);
+    } catch (error) {
+      await this.trackIpFailure(clientIp, 'google-oauth', ctx);
+      await this.recordSecurityEvent({
+        eventType: SecurityEventType.LOGIN_FAILED,
+        ctx,
+        reason: `Geçersiz Google ID token: ${(error as Error).message}`,
+      });
+      throw new UnauthorizedException('Google kimlik doğrulaması başarısız oldu.');
+    }
+
+    const googleSub = payload.sub?.trim();
+    const emailLower = payload.email?.toLowerCase().trim();
+    if (!googleSub || !emailLower || payload.email_verified !== true) {
+      await this.recordSecurityEvent({
+        eventType: SecurityEventType.LOGIN_FAILED,
+        email: emailLower || null,
+        ctx,
+        reason: 'Google hesabında doğrulanmış e-posta bulunamadı',
+      });
+      throw new UnauthorizedException('Google hesabınızın e-posta adresi doğrulanmamış.');
+    }
+
+    let credentials = await this.credentialsRepository
+      .createQueryBuilder('c')
+      .addSelect('c.password')
+      .addSelect('c.googleId')
+      .addSelect('c.refreshToken')
+      .where('c.googleId = :googleId OR c.email = :email', {
+        googleId: googleSub,
+        email: emailLower,
+      })
+      .getOne();
+
+    let user: User | null = null;
+    let isNewUser = false;
+
+    if (credentials) {
+      if (credentials.googleId && credentials.googleId !== googleSub) {
+        await this.recordSecurityEvent({
+          eventType: SecurityEventType.LOGIN_FAILED,
+          userId: credentials.userId,
+          email: emailLower,
+          ctx,
+          reason: 'Google hesap kimliği (sub) uyuşmazlığı',
+        });
+        throw new UnauthorizedException('Bu e-posta başka bir Google hesabı ile ilişkilendirilmiş.');
+      }
+
+      user = await this.userRepository.findOne({
+        where: { id: credentials.userId, deletedAt: IsNull() },
+      });
+
+      if (!user) {
+        throw new UnauthorizedException('Hesap bulunamadı veya silinmiş.');
+      }
+
+      if (user.isPermanentlyBanned) {
+        await this.recordSecurityEvent({
+          eventType: SecurityEventType.BANNED_LOGIN_ATTEMPT,
+          userId: user.id,
+          email: emailLower,
+          ctx,
+          reason: 'Kalıcı banlı hesap Google giriş denemesi',
+        });
+        throw new ForbiddenException('Hesabınız kalıcı olarak askıya alınmıştır.');
+      }
+
+      if (user.bannedUntil && new Date(user.bannedUntil) > now) {
+        await this.recordSecurityEvent({
+          eventType: SecurityEventType.BANNED_LOGIN_ATTEMPT,
+          userId: user.id,
+          email: emailLower,
+          ctx,
+          reason: `Geçici banlı hesap Google giriş denemesi (bitiş: ${new Date(user.bannedUntil).toISOString()})`,
+        });
+        throw new ForbiddenException('Hesabınız geçici olarak askıya alınmıştır.');
+      }
+
+      if (!credentials.googleId) {
+        const nextProvider = credentials.password ? 'both' : 'google';
+        await this.credentialsRepository.update(
+          { id: credentials.id },
+          { googleId: googleSub, authProvider: nextProvider },
+        );
+      }
+
+      if (!user.isVerified || (!user.avatar && payload.picture)) {
+        user.isVerified = true;
+        if (!user.avatar && payload.picture) {
+          user.avatar = payload.picture;
+        }
+        await this.userRepository.save(user);
+      }
+    } else {
+      isNewUser = true;
+      const fallbackName = emailLower.split('@')[0] || 'Civarımda Kullanıcısı';
+      const displayName = (payload.name || '').trim().slice(0, 50) || fallbackName;
+
+      const created = await this.dataSource.transaction(async (manager) => {
+        const newUser = manager.create(User, {
+          fullName: displayName,
+          avatar: payload.picture || null,
+          isVerified: true,
+        });
+        await manager.save(User, newUser);
+
+        const newCreds = manager.create(UserCredentials, {
+          userId: newUser.id,
+          email: emailLower,
+          password: null,
+          googleId: googleSub,
+          authProvider: 'google',
+          tokenVersion: 1,
+          lastLoginAt: now,
+          lastLoginIp: clientIp,
+        });
+        await manager.save(UserCredentials, newCreds);
+        return { newUser, newCreds };
+      });
+
+      user = created.newUser;
+      credentials = created.newCreds;
+    }
+
+    const tokenVersion = credentials.tokenVersion || 1;
+    const tokens = await this.generateTokens(user.id, tokenVersion);
+    const tokenHash = this.hashToken(tokens.refreshToken);
+
+    await Promise.all([
+      this.redisService.set(`refresh_token:${user.id}`, tokenHash, TOKEN_VERSION_TTL_SECONDS),
+      this.redisService.set(`auth:tv:${user.id}`, String(tokenVersion), TOKEN_VERSION_TTL_SECONDS),
+      this.redisService.del(`auth:acct_lock:${emailLower}`),
+      this.credentialsRepository.update(
+        { id: credentials.id },
+        {
+          refreshToken: tokenHash,
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+          lastLoginAt: now,
+          lastLoginIp: clientIp,
+        },
+      ),
+    ]);
+
+    if (isNewUser && dto.referralCode && this.referralsService) {
+      try {
+        await this.referralsService.attributeSignup({
+          referredUserId: user.id,
+          referralCode: dto.referralCode,
+          ipAddress: clientIp,
+          deviceFingerprint: dto.deviceId || null,
+        });
+      } catch (err) {
+        this.logger.warn(`Google kaydı referans kodu işlenemedi: ${(err as Error).message}`, 'AuthService');
+      }
+    }
+
+    await this.recordSecurityEvent({
+      eventType: SecurityEventType.LOGIN_SUCCESS,
+      userId: user.id,
+      email: emailLower,
+      ctx,
+      reason: isNewUser ? 'Google ile yeni hesap kaydı ve ilk oturum' : 'Google ile başarılı giriş',
+      metadata: { provider: 'google', isNewUser },
+    });
+
+    return { ...tokens, user: this.sanitizeUser(user) };
+  }
+
   async refreshToken(dto: RefreshTokenDto, ctx?: AuthRequestContext) {
     try {
       const refreshSecret =
@@ -572,6 +793,10 @@ export class AuthService {
 
     if (!credentials) {
       throw new UnauthorizedException('Kullanıcı kimlik bilgileri bulunamadı.');
+    }
+
+    if (!credentials.password) {
+      throw new BadRequestException('Bu hesap Google ile oluşturulmuştur. Google ile giriş yapmaya devam edebilirsiniz.');
     }
 
     if (!(await credentials.comparePassword(currentPassword))) {

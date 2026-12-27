@@ -45,3 +45,19 @@ export class RefreshTokenDto {
   @IsNotEmpty({ message: 'Refresh token is required' })
   refreshToken: string;
 }
+
+export class GoogleLoginDto {
+  @IsString()
+  @IsNotEmpty({ message: 'Google ID token is required' })
+  idToken: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  referralCode?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  deviceId?: string;
+}

@@ -2,7 +2,7 @@ import { Controller, Post, Body, Get, UseGuards, Put, Req } from '@nestjs/common
 import { Throttle } from '@nestjs/throttler';
 import type { Request } from 'express';
 import { AuthRequestContext, AuthService } from './auth.service';
-import { RegisterDto, LoginDto, RefreshTokenDto } from './dto/auth.dto';
+import { RegisterDto, LoginDto, RefreshTokenDto, GoogleLoginDto } from './dto/auth.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
 import { JwtAuthGuard } from '../guards/jwt.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -31,6 +31,12 @@ export class AuthController {
   @Throttle({ default: { limit: 8, ttl: 60000 } }) // Dakikada IP başına en fazla 8 giriş denemesi
   async login(@Body() dto: LoginDto, @Req() req: Request) {
     return this.authService.login(dto, extractAuthContext(req));
+  }
+
+  @Post('google')
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  async googleLogin(@Body() dto: GoogleLoginDto, @Req() req: Request) {
+    return this.authService.googleLogin(dto, extractAuthContext(req));
   }
 
   @Post('refresh')
