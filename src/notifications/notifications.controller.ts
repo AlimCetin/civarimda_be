@@ -1,4 +1,17 @@
-import { Controller, Get, Put, Param, Query, UseGuards, ParseIntPipe, DefaultValuePipe } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Put,
+  Post,
+  Delete,
+  Body,
+  Param,
+  Query,
+  UseGuards,
+  ParseIntPipe,
+  DefaultValuePipe,
+  BadRequestException,
+} from '@nestjs/common';
 import { NotificationsService } from './notifications.service';
 import { JwtAuthGuard } from '../guards/jwt.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -8,6 +21,34 @@ import { User } from '../entities/user.entity';
 @UseGuards(JwtAuthGuard)
 export class NotificationsController {
   constructor(private notificationsService: NotificationsService) {}
+
+  @Post('device-token')
+  async registerDeviceToken(
+    @CurrentUser() user: User,
+    @Body() body: { token?: string; platform?: string; deviceId?: string },
+  ) {
+    const token = body?.token?.trim();
+    if (!token) {
+      throw new BadRequestException('Cihaz bildirim tokenı zorunludur.');
+    }
+    return this.notificationsService.registerDeviceToken({
+      userId: user.id,
+      token,
+      platform: body?.platform?.trim() || 'android',
+      deviceId: body?.deviceId?.trim() || null,
+    });
+  }
+
+  @Delete('device-token')
+  async unregisterDeviceToken(
+    @CurrentUser() user: User,
+    @Body() body?: { token?: string },
+    @Query('token') queryToken?: string,
+  ) {
+    const token = (body?.token || queryToken || '').trim() || undefined;
+    await this.notificationsService.unregisterDeviceToken(user.id, token);
+    return { message: 'Device token unregistered' };
+  }
 
   @Get('unread/count')
   async getUnreadCount(@CurrentUser() user: User) {

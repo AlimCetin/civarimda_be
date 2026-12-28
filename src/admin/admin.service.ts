@@ -12,11 +12,15 @@ import { UserCredentials } from '../entities/user-credentials.entity';
 import { ActivityLog, ActivityType } from '../entities/activity-log.entity';
 import { SecurityAuditLog, SecurityEventType } from '../entities/security-audit-log.entity';
 import { Post } from '../entities/post.entity';
+import { DeviceToken } from '../entities/device-token.entity';
+import { PushCampaign } from '../entities/push-campaign.entity';
 import { BanUserDto } from './dto/ban-user.dto';
 import { ChangeRoleDto } from './dto/change-role.dto';
+import { PreviewPushDto, SendPushDto } from './dto/send-push.dto';
 import { isValidId } from '../common/utils/id.util';
 import { RedisService } from '../common/redis/redis.service';
 import { StorageService } from '../common/storage/storage.service';
+import { NotificationsService } from '../notifications/notifications.service';
 
 @Injectable()
 export class AdminService {
@@ -26,8 +30,11 @@ export class AdminService {
     @InjectRepository(ActivityLog) private activityLogRepository: Repository<ActivityLog>,
     @InjectRepository(SecurityAuditLog) private securityLogRepository: Repository<SecurityAuditLog>,
     @InjectRepository(Post) private postRepository: Repository<Post>,
+    @InjectRepository(DeviceToken) private deviceTokenRepository: Repository<DeviceToken>,
+    @InjectRepository(PushCampaign) private pushCampaignRepository: Repository<PushCampaign>,
     private readonly redisService: RedisService,
     @Optional() private readonly storageService?: StorageService,
+    @Optional() private readonly notificationsService?: NotificationsService,
   ) {}
 
   async getDashboardStatistics() {
@@ -690,6 +697,204 @@ export class AdminService {
         limit: maxLimit,
         total,
         hasMore: skip + logs.length < total,
+      },
+    };
+  }
+
+  private async resolvePushTargets(dto: PreviewPushDto): Promise<{
+    tokens: string[];
+    targetUsersCount: number;
+    resolvedUserId: string | null;
+    resolvedEmail: string | null;
+  }> {
+    if (dto.audience === 'single_user') {
+      const input = (dto.targetEmail || '').trim();
+      if (!input) {
+        throw new BadRequestException('Tekil gönderim için e-posta veya kullanıcı ID giriniz.');
+      }
+
+      let targetUserId: string | null = null;
+      let resolvedEmail: string | null = null;
+
+      if (input.includes('@')) {
+        const cred = await this.credentialsRepository
+          .createQueryBuilder('c')
+          .where('LOWER(c.email) = :email', { email: input.toLowerCase() })
+          .getOne();
+        if (cred) {
+          targetUserId = cred.userId;
+          resolvedEmail = cred.email;
+        }
+      } else if (isValidId(input)) {
+        const u = await this.userRepository.findOne({ where: { id: input, deletedAt: IsNull() } });
+        if (u) {
+          targetUserId = u.id;
+        }
+      }
+
+      if (!targetUserId) {
+        return { tokens: [], targetUsersCount: 0, resolvedUserId: null, resolvedEmail: input };
+      }
+
+      const tokenRecords = await this.deviceTokenRepository.find({
+        where: { userId: targetUserId, isActive: true },
+      });
+      return {
+        tokens: tokenRecords.map((t) => t.token),
+        targetUsersCount: 1,
+        resolvedUserId: targetUserId,
+        resolvedEmail,
+      };
+    }
+
+    const userQb = this.userRepository
+      .createQueryBuilder('u')
+      .select(['u.id'])
+      .where('u.deletedAt IS NULL')
+      .andWhere('u.isPermanentlyBanned = false');
+
+    if (dto.audience === 'business') {
+      userQb.andWhere('u.isBusiness = true');
+    } else if (dto.audience === 'individual') {
+      userQb.andWhere('u.isBusiness = false');
+    } else if (dto.audience === 'city') {
+      const city = (dto.targetCity || '').trim();
+      if (!city) {
+        throw new BadRequestException('Şehir bazlı gönderim için şehir adı giriniz.');
+      }
+      userQb.andWhere('LOWER(u.businessCity) = :city', { city: city.toLowerCase() });
+    }
+
+    const users = await userQb.getMany();
+    const userIds = users.map((u) => u.id);
+    if (userIds.length === 0) {
+      return { tokens: [], targetUsersCount: 0, resolvedUserId: null, resolvedEmail: null };
+    }
+
+    const tokenRecords = await this.deviceTokenRepository.find({
+      where: { userId: In(userIds), isActive: true },
+    });
+
+    return {
+      tokens: tokenRecords.map((t) => t.token),
+      targetUsersCount: userIds.length,
+      resolvedUserId: null,
+      resolvedEmail: null,
+    };
+  }
+
+  async getAdminPushStats() {
+    const [activeDevicesCount, androidDevicesCount, iosDevicesCount, totalCampaigns, lastCampaign] =
+      await Promise.all([
+        this.deviceTokenRepository.count({ where: { isActive: true } }),
+        this.deviceTokenRepository.count({ where: { isActive: true, platform: 'android' } }),
+        this.deviceTokenRepository.count({ where: { isActive: true, platform: 'ios' } }),
+        this.pushCampaignRepository.count(),
+        this.pushCampaignRepository.find({
+          order: { createdAt: 'DESC' },
+          take: 1,
+        }),
+      ]);
+
+    const cityRows = await this.userRepository
+      .createQueryBuilder('u')
+      .select('DISTINCT u.businessCity', 'city')
+      .where('u.deletedAt IS NULL')
+      .andWhere('u.businessCity IS NOT NULL')
+      .andWhere("TRIM(u.businessCity) <> ''")
+      .orderBy('u.businessCity', 'ASC')
+      .getRawMany<{ city: string }>();
+
+    return {
+      activeDevicesCount,
+      androidDevicesCount,
+      iosDevicesCount,
+      totalCampaigns,
+      lastSentAt: lastCampaign[0]?.createdAt || null,
+      availableCities: cityRows.map((r) => r.city),
+    };
+  }
+
+  async previewAdminPushCount(dto: PreviewPushDto) {
+    const { tokens, targetUsersCount } = await this.resolvePushTargets(dto);
+    return {
+      targetUsersCount,
+      targetTokensCount: tokens.length,
+    };
+  }
+
+  async sendAdminPush(dto: SendPushDto, adminUser: User) {
+    const title = dto.title.trim();
+    const body = dto.body.trim();
+    const targetScreen = dto.targetScreen || 'home';
+
+    const { tokens, resolvedUserId, resolvedEmail } = await this.resolvePushTargets(dto);
+    const { sentCount, failedCount } = this.notificationsService
+      ? await this.notificationsService.sendPushToTokens(tokens, {
+          title,
+          body,
+          data: {
+            type: 'admin_broadcast',
+            screen: targetScreen,
+          },
+        })
+      : { sentCount: 0, failedCount: tokens.length };
+
+    const campaign = this.pushCampaignRepository.create({
+      title,
+      body,
+      audience: dto.audience,
+      targetCity: dto.audience === 'city' ? dto.targetCity?.trim() || null : null,
+      targetUserId: resolvedUserId,
+      targetEmail: dto.audience === 'single_user' ? resolvedEmail : null,
+      targetScreen,
+      totalTargetTokens: tokens.length,
+      sentCount,
+      failedCount,
+      sentByAdminId: adminUser.id,
+      sentByAdminName: adminUser.fullName || 'Admin',
+    });
+    const saved = await this.pushCampaignRepository.save(campaign);
+
+    await this.activityLogRepository.save(
+      this.activityLogRepository.create({
+        adminId: adminUser.id,
+        activityType: ActivityType.PUSH_SENT,
+        targetUserId: resolvedUserId,
+        description: `Admin push bildirimi gönderildi: "${title}" (${sentCount}/${tokens.length} cihaz)`,
+        metadata: {
+          campaignId: saved.id,
+          audience: dto.audience,
+          targetCity: saved.targetCity,
+          targetScreen,
+          sentCount,
+          failedCount,
+        },
+      }),
+    );
+
+    return saved;
+  }
+
+  async getAdminPushHistory(page: number = 1, limit: number = 20) {
+    const safePage = Math.max(page, 1);
+    const maxLimit = Math.min(Math.max(limit, 1), 50);
+    const skip = (safePage - 1) * maxLimit;
+
+    const [campaigns, total] = await this.pushCampaignRepository.findAndCount({
+      order: { createdAt: 'DESC' },
+      skip,
+      take: maxLimit,
+    });
+
+    return {
+      campaigns,
+      total,
+      pagination: {
+        page: safePage,
+        limit: maxLimit,
+        total,
+        hasMore: skip + campaigns.length < total,
       },
     };
   }

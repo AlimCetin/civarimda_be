@@ -7,6 +7,8 @@ import { UserCredentials } from '../entities/user-credentials.entity';
 import { ActivityLog } from '../entities/activity-log.entity';
 import { SecurityAuditLog } from '../entities/security-audit-log.entity';
 import { Post } from '../entities/post.entity';
+import { DeviceToken } from '../entities/device-token.entity';
+import { PushCampaign } from '../entities/push-campaign.entity';
 import { AdminGuard } from '../common/guards/admin.guard';
 import { ModeratorGuard } from '../common/guards/moderator.guard';
 
@@ -18,6 +20,8 @@ import { ModeratorGuard } from '../common/guards/moderator.guard';
       ActivityLog,
       SecurityAuditLog,
       Post,
+      DeviceToken,
+      PushCampaign,
     ]),
   ],
   controllers: [AdminController],

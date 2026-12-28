@@ -14,6 +14,7 @@ import { User } from '../entities/user.entity';
 import { Ad, AdScope, AdStatus } from '../entities/ad.entity';
 import { RedisService } from '../common/redis/redis.service';
 import { StorageService } from '../common/storage/storage.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { isValidId } from '../common/utils/id.util';
 import { getMutuallyBlockedUserIds } from '../common/utils/block.util';
 
@@ -28,6 +29,7 @@ export class PostsService {
     private readonly redisService: RedisService,
     private readonly dataSource: DataSource,
     @Optional() private readonly storageService?: StorageService,
+    @Optional() private readonly notificationsService?: NotificationsService,
   ) {}
 
   /**
@@ -649,6 +651,14 @@ export class PostsService {
         } else {
           await this.redisService.set(cacheKey, '1', 60);
         }
+
+        this.notificationsService
+          ?.sendPushToUser(post.userId, {
+            title: 'Yeni Beğeni',
+            body: 'Gönderin beğenildi.',
+            data: { type: 'like', postId },
+          })
+          .catch(() => {});
       }
       return { message: 'Liked' };
     }
@@ -759,6 +769,17 @@ export class PostsService {
       where: { id: userId },
       select: ['id', 'fullName', 'avatar'],
     });
+
+    if (post.userId !== userId) {
+      const actorName = user?.fullName || 'Bir kullanıcı';
+      this.notificationsService
+        ?.sendPushToUser(post.userId, {
+          title: 'Yeni Yorum',
+          body: `${actorName} gönderine yorum yaptı.`,
+          data: { type: 'comment', postId },
+        })
+        .catch(() => {});
+    }
 
     return {
       id: comment.id,

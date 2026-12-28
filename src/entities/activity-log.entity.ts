@@ -21,6 +21,7 @@ export enum ActivityType {
   AD_UPDATED = 'ad_updated',
   AD_DELETED = 'ad_deleted',
   ROLE_CHANGED = 'role_changed',
+  PUSH_SENT = 'push_sent',
 }
 
 @Entity('activity_logs')

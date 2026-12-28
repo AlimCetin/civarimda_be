@@ -14,6 +14,7 @@ import { Notification } from '../entities/notification.entity';
 import { SalonServiceItem } from '../entities/salon-service.entity';
 import { User } from '../entities/user.entity';
 import { RedisService } from '../common/redis/redis.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import {
   CreateAppointmentDto,
   CreateSalonServiceDto,
@@ -71,6 +72,7 @@ export class AppointmentsService {
     private readonly notificationRepo: Repository<Notification>,
     private readonly dataSource: DataSource,
     @Optional() private readonly redisService?: RedisService,
+    @Optional() private readonly notificationsService?: NotificationsService,
   ) {}
 
   private async assertBusinessOwner(userId: string): Promise<User> {
@@ -411,6 +413,14 @@ export class AppointmentsService {
         await this.redisService.del(`notification:unread:${dto.businessUserId}`).catch(() => {});
       }
 
+      this.notificationsService
+        ?.sendPushToUser(dto.businessUserId, {
+          title: 'Yeni Randevu Talebi',
+          body: `${dto.appointmentDate} ${dto.startTime} için yeni randevu talebi geldi.`,
+          data: { type: 'appointment', appointmentId: saved.id },
+        })
+        .catch(() => {});
+
       return saved;
     });
   }
@@ -531,6 +541,22 @@ export class AppointmentsService {
     if (this.redisService) {
       await this.redisService.del(`notification:unread:${targetUserId}`).catch(() => {});
     }
+
+    const statusLabel =
+      dto.status === AppointmentStatus.CONFIRMED
+        ? 'onaylandı'
+        : dto.status === AppointmentStatus.CANCELLED
+          ? 'iptal edildi'
+          : dto.status === AppointmentStatus.COMPLETED
+            ? 'tamamlandı'
+            : 'güncellendi';
+    this.notificationsService
+      ?.sendPushToUser(targetUserId, {
+        title: 'Randevu Durumu Güncellendi',
+        body: `${appt.appointmentDate} ${appt.startTime} randevusu ${statusLabel}.`,
+        data: { type: 'appointment', appointmentId: saved.id, status: dto.status },
+      })
+      .catch(() => {});
 
     return saved;
   }

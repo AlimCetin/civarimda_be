@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/common';
+import { Injectable, NotFoundException, ForbiddenException, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository, In, IsNull } from 'typeorm';
 import { Conversation } from '../entities/conversation.entity';
@@ -6,6 +6,7 @@ import { Message } from '../entities/message.entity';
 import { Notification } from '../entities/notification.entity';
 import { User } from '../entities/user.entity';
 import { RedisService } from '../common/redis/redis.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { getMutuallyBlockedUserIds } from '../common/utils/block.util';
 
 @Injectable()
@@ -17,6 +18,7 @@ export class MessagesService {
     @InjectRepository(User) private userRepository: Repository<User>,
     private readonly redisService: RedisService,
     private readonly dataSource: DataSource,
+    @Optional() private readonly notificationsService?: NotificationsService,
   ) {}
 
   async getConversations(userId: string, page: number = 1, limit: number = 20) {
@@ -281,6 +283,15 @@ export class MessagesService {
     }
 
     await this.redisService.del(`messages:unread:${receiverId}`);
+
+    const preview = text.trim().slice(0, 90);
+    this.notificationsService
+      ?.sendPushToUser(receiverId, {
+        title: 'Yeni Mesaj',
+        body: preview || 'Yeni bir mesajınız var.',
+        data: { type: 'message', conversationId: conversation.id, senderId },
+      })
+      .catch(() => {});
 
     return {
       id: message.id,

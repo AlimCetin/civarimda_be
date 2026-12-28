@@ -19,6 +19,7 @@ import { User } from '../entities/user.entity';
 import { AdminService } from './admin.service';
 import { BanUserDto } from './dto/ban-user.dto';
 import { ChangeRoleDto } from './dto/change-role.dto';
+import { PreviewPushDto, SendPushDto } from './dto/send-push.dto';
 import { ActivityType } from '../entities/activity-log.entity';
 import { SecurityEventType } from '../entities/security-audit-log.entity';
 import { StorageService } from '../common/storage/storage.service';
@@ -140,6 +141,33 @@ export class AdminController {
     @Query('ipAddress') ipAddress?: string,
   ) {
     return this.adminService.getSecurityLogs(page, limit, eventType, email, ipAddress);
+  }
+
+  @Get('notifications/stats')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async getPushStats() {
+    return this.adminService.getAdminPushStats();
+  }
+
+  @Get('notifications/history')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async getPushHistory(
+    @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number = 1,
+    @Query('limit', new DefaultValuePipe(20), ParseIntPipe) limit: number = 20,
+  ) {
+    return this.adminService.getAdminPushHistory(page, limit);
+  }
+
+  @Post('notifications/preview-count')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async previewPushCount(@Body() dto: PreviewPushDto) {
+    return this.adminService.previewAdminPushCount(dto);
+  }
+
+  @Post('notifications/send')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async sendAdminPush(@Body() dto: SendPushDto, @CurrentUser() admin: User) {
+    return this.adminService.sendAdminPush(dto, admin);
   }
 }
 
