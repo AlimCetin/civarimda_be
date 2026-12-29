@@ -192,8 +192,6 @@ export class ReferralsService {
 
     const safeBizName = escapeHtml(record.businessName);
     const safeCity = escapeHtml(record.city);
-    const safeCode = escapeHtml(record.code);
-    const safeUrl = escapeHtml(shareUrl);
 
     return `<!doctype html>
 <html lang="tr">
@@ -212,8 +210,6 @@ export class ReferralsService {
     .headline { font-size: 22px; font-weight: 800; color: #0284c7; margin: 0 0 10px; }
     .sub { font-size: 15px; color: #334155; max-width: 500px; margin: 0 auto 24px; line-height: 1.5; }
     .qr-wrap { display: inline-block; padding: 18px; background: #fff; border: 3px dashed #0095f6; border-radius: 22px; margin-bottom: 20px; }
-    .code-box { display: inline-block; background: #f8fafc; border: 2px solid #cbd5e1; border-radius: 14px; padding: 12px 24px; font-family: monospace; font-size: 22px; font-weight: 800; letter-spacing: 2px; color: #0f172a; margin-bottom: 12px; }
-    .url { font-size: 13px; color: #64748b; margin-top: 6px; }
     .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 26px; text-align: left; }
     .step { background: #f8fafc; border-radius: 12px; padding: 14px; border: 1px solid #e2e8f0; }
     .step b { display: block; color: #0095f6; font-size: 14px; margin-bottom: 4px; }
@@ -230,20 +226,13 @@ export class ReferralsService {
     <div class="headline">QR Kodu Okut, İndirimleri ve Fırsatları Yakala!</div>
     <p class="sub">Telefonunuzun kamerasını aşağıdaki QR koda tutun, Civarımda uygulamasını ücretsiz indirin ve bu işletmenin özel kampanyalarından yararlanın.</p>
     <div class="qr-wrap">${qrSvg}</div>
-    <div><div class="code-box">${safeCode}</div></div>
-    <div class="url">${safeUrl}</div>
     <div class="steps">
       <div class="step"><b>1. Kamerayı Aç</b><span>QR kodu telefon kameranızla okutun.</span></div>
       <div class="step"><b>2. Uygulamayı İndir</b><span>Play Store veya App Store'dan ücretsiz yükleyin.</span></div>
       <div class="step"><b>3. Kayıt Ol & Kazan</b><span>Kod otomatik tanımlanır, indirimler hemen açılır.</span></div>
     </div>
-    <button type="button" id="printPosterBtn" class="print-btn">Yazdır / PDF Kaydet</button>
+    <button class="print-btn" onclick="window.print()">Yazdır / PDF Kaydet</button>
   </div>
-  <script>
-    document.getElementById('printPosterBtn')?.addEventListener('click', function () {
-      window.print();
-    });
-  </script>
 </body>
 </html>`;
   }
