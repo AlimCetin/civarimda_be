@@ -13,6 +13,7 @@ import { BusinessReferralCode } from '../entities/business-referral-code.entity'
 import { Ad } from '../entities/ad.entity';
 import { Campaign } from '../entities/campaign.entity';
 import { Appointment } from '../entities/appointment.entity';
+import { Notification } from '../entities/notification.entity';
 import { AdminGuard } from '../common/guards/admin.guard';
 import { ModeratorGuard } from '../common/guards/moderator.guard';
 
@@ -30,6 +31,7 @@ import { ModeratorGuard } from '../common/guards/moderator.guard';
       Ad,
       Campaign,
       Appointment,
+      Notification,
     ]),
   ],
   controllers: [AdminController],

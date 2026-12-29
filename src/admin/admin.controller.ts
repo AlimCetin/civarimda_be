@@ -201,5 +201,25 @@ export class AdminController {
   ) {
     return this.adminService.setBusinessVerification(id, Boolean(body?.verified), admin.id);
   }
+
+  @Post('users/:id/message')
+  @UseGuards(JwtAuthGuard, ModeratorGuard)
+  async sendMessageToUser(
+    @Param('id') id: string,
+    @Body() body: { title?: string; message?: string },
+    @CurrentUser() admin: User,
+  ) {
+    return this.adminService.sendMessageToUser(id, admin, body);
+  }
+
+  @Delete('users/:id')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async deleteUser(
+    @Param('id') id: string,
+    @Body() body: { reason?: string },
+    @CurrentUser() admin: User,
+  ) {
+    return this.adminService.deleteUser(id, admin, body?.reason);
+  }
 }
 

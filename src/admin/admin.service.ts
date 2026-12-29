@@ -18,6 +18,7 @@ import { BusinessReferralCode } from '../entities/business-referral-code.entity'
 import { Ad, AdStatus } from '../entities/ad.entity';
 import { Campaign } from '../entities/campaign.entity';
 import { Appointment } from '../entities/appointment.entity';
+import { Notification } from '../entities/notification.entity';
 import { BanUserDto } from './dto/ban-user.dto';
 import { ChangeRoleDto } from './dto/change-role.dto';
 import { PreviewPushDto, SendPushDto } from './dto/send-push.dto';
@@ -40,6 +41,7 @@ export class AdminService {
     @InjectRepository(Ad) private adRepository: Repository<Ad>,
     @InjectRepository(Campaign) private campaignRepository: Repository<Campaign>,
     @InjectRepository(Appointment) private appointmentRepository: Repository<Appointment>,
+    @InjectRepository(Notification) private notificationRepository: Repository<Notification>,
     private readonly redisService: RedisService,
     @Optional() private readonly storageService?: StorageService,
     @Optional() private readonly notificationsService?: NotificationsService,
@@ -1083,5 +1085,114 @@ export class AdminService {
       id: user.id,
       businessVerified: user.businessVerified,
     };
+  }
+
+  async sendMessageToUser(
+    targetUserId: string,
+    adminUser: User,
+    body: { title?: string; message?: string },
+  ) {
+    if (!isValidId(targetUserId)) {
+      throw new BadRequestException('Geçersiz kullanıcı ID.');
+    }
+    const message = (body?.message || '').trim();
+    if (!message) {
+      throw new BadRequestException('Mesaj metni zorunludur.');
+    }
+    if (message.length > 1000) {
+      throw new BadRequestException('Mesaj en fazla 1000 karakter olabilir.');
+    }
+
+    const targetUser = await this.userRepository.findOne({
+      where: { id: targetUserId, deletedAt: IsNull() },
+    });
+    if (!targetUser) {
+      throw new NotFoundException('Kullanıcı bulunamadı.');
+    }
+
+    const title = (body?.title || '').trim() || 'Civarımda Yönetim Mesajı';
+
+    await this.notificationRepository.save(
+      this.notificationRepository.create({
+        userId: targetUserId,
+        fromUserId: adminUser.id,
+        type: 'admin_message',
+        postOwnerName: `${title}: ${message.slice(0, 180)}`,
+        read: false,
+      }),
+    );
+
+    await this.redisService.del(`notification:unread:${targetUserId}`).catch(() => {});
+
+    if (this.notificationsService) {
+      this.notificationsService
+        .sendPushToUser(targetUserId, {
+          title,
+          body: message.slice(0, 180),
+          data: { type: 'admin_message', screen: 'home' },
+        })
+        .catch(() => {});
+    }
+
+    await this.activityLogRepository.save(
+      this.activityLogRepository.create({
+        adminId: adminUser.id,
+        activityType: ActivityType.ADMIN_MESSAGE_SENT,
+        targetUserId,
+        description: `${targetUser.fullName} kullanıcısına yönetim mesajı gönderildi: "${title}"`,
+        metadata: { title, message },
+      }),
+    );
+
+    return { sent: true, targetUserId };
+  }
+
+  async deleteUser(targetUserId: string, adminUser: User, reason?: string) {
+    if (!isValidId(targetUserId)) {
+      throw new BadRequestException('Geçersiz kullanıcı ID.');
+    }
+    if (targetUserId === adminUser.id) {
+      throw new ForbiddenException('Kendi hesabınızı silemezsiniz.');
+    }
+
+    const targetUser = await this.userRepository.findOne({
+      where: { id: targetUserId, deletedAt: IsNull() },
+    });
+    if (!targetUser) {
+      throw new NotFoundException('Kullanıcı bulunamadı.');
+    }
+    if (targetUser.role === 'super_admin' && adminUser.role !== 'super_admin') {
+      throw new ForbiddenException('Süper yönetici hesabı silinemez.');
+    }
+
+    const now = new Date();
+    targetUser.deletedAt = now;
+    targetUser.isPermanentlyBanned = true;
+    await this.userRepository.save(targetUser);
+
+    const cred = await this.credentialsRepository.findOne({ where: { userId: targetUserId } });
+    const nextTv = (cred?.tokenVersion || 1) + 1;
+
+    await Promise.all([
+      this.credentialsRepository.update(
+        { userId: targetUserId },
+        { refreshToken: null, tokenVersion: nextTv },
+      ),
+      this.deviceTokenRepository.update({ userId: targetUserId }, { isActive: false }),
+      this.redisService.del(`refresh_token:${targetUserId}`).catch(() => {}),
+      this.redisService.set(`auth:tv:${targetUserId}`, String(nextTv), 7 * 24 * 60 * 60).catch(() => {}),
+    ]);
+
+    await this.activityLogRepository.save(
+      this.activityLogRepository.create({
+        adminId: adminUser.id,
+        activityType: ActivityType.USER_DELETED,
+        targetUserId,
+        description: `${targetUser.fullName} hesabı silindi${reason?.trim() ? ` (${reason.trim()})` : ''}.`,
+        metadata: { reason: reason?.trim() || null },
+      }),
+    );
+
+    return { deleted: true, id: targetUserId };
   }
 }

@@ -23,6 +23,8 @@ export enum ActivityType {
   ROLE_CHANGED = 'role_changed',
   PUSH_SENT = 'push_sent',
   BUSINESS_VERIFIED = 'business_verified',
+  USER_DELETED = 'user_deleted',
+  ADMIN_MESSAGE_SENT = 'admin_message_sent',
 }
 
 @Entity('activity_logs')

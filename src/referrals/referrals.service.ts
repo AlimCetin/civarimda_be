@@ -237,8 +237,13 @@ export class ReferralsService {
       <div class="step"><b>2. Uygulamayı İndir</b><span>Play Store veya App Store'dan ücretsiz yükleyin.</span></div>
       <div class="step"><b>3. Kayıt Ol & Kazan</b><span>Kod otomatik tanımlanır, indirimler hemen açılır.</span></div>
     </div>
-    <button class="print-btn" onclick="window.print()">Yazdır / PDF Kaydet</button>
+    <button type="button" id="printPosterBtn" class="print-btn">Yazdır / PDF Kaydet</button>
   </div>
+  <script>
+    document.getElementById('printPosterBtn')?.addEventListener('click', function () {
+      window.print();
+    });
+  </script>
 </body>
 </html>`;
   }
