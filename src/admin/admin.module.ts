@@ -9,6 +9,10 @@ import { SecurityAuditLog } from '../entities/security-audit-log.entity';
 import { Post } from '../entities/post.entity';
 import { DeviceToken } from '../entities/device-token.entity';
 import { PushCampaign } from '../entities/push-campaign.entity';
+import { BusinessReferralCode } from '../entities/business-referral-code.entity';
+import { Ad } from '../entities/ad.entity';
+import { Campaign } from '../entities/campaign.entity';
+import { Appointment } from '../entities/appointment.entity';
 import { AdminGuard } from '../common/guards/admin.guard';
 import { ModeratorGuard } from '../common/guards/moderator.guard';
 
@@ -22,6 +26,10 @@ import { ModeratorGuard } from '../common/guards/moderator.guard';
       Post,
       DeviceToken,
       PushCampaign,
+      BusinessReferralCode,
+      Ad,
+      Campaign,
+      Appointment,
     ]),
   ],
   controllers: [AdminController],

@@ -14,6 +14,10 @@ import { SecurityAuditLog, SecurityEventType } from '../entities/security-audit-
 import { Post } from '../entities/post.entity';
 import { DeviceToken } from '../entities/device-token.entity';
 import { PushCampaign } from '../entities/push-campaign.entity';
+import { BusinessReferralCode } from '../entities/business-referral-code.entity';
+import { Ad, AdStatus } from '../entities/ad.entity';
+import { Campaign } from '../entities/campaign.entity';
+import { Appointment } from '../entities/appointment.entity';
 import { BanUserDto } from './dto/ban-user.dto';
 import { ChangeRoleDto } from './dto/change-role.dto';
 import { PreviewPushDto, SendPushDto } from './dto/send-push.dto';
@@ -32,6 +36,10 @@ export class AdminService {
     @InjectRepository(Post) private postRepository: Repository<Post>,
     @InjectRepository(DeviceToken) private deviceTokenRepository: Repository<DeviceToken>,
     @InjectRepository(PushCampaign) private pushCampaignRepository: Repository<PushCampaign>,
+    @InjectRepository(BusinessReferralCode) private businessRefRepository: Repository<BusinessReferralCode>,
+    @InjectRepository(Ad) private adRepository: Repository<Ad>,
+    @InjectRepository(Campaign) private campaignRepository: Repository<Campaign>,
+    @InjectRepository(Appointment) private appointmentRepository: Repository<Appointment>,
     private readonly redisService: RedisService,
     @Optional() private readonly storageService?: StorageService,
     @Optional() private readonly notificationsService?: NotificationsService,
@@ -896,6 +904,184 @@ export class AdminService {
         total,
         hasMore: skip + campaigns.length < total,
       },
+    };
+  }
+
+  async getBusinesses(params: {
+    page?: number;
+    limit?: number;
+    search?: string;
+    verified?: boolean;
+    city?: string;
+    category?: string;
+  }) {
+    const safePage = Math.max(params.page || 1, 1);
+    const maxLimit = Math.min(Math.max(params.limit || 20, 1), 100);
+    const skip = (safePage - 1) * maxLimit;
+
+    const qb = this.userRepository
+      .createQueryBuilder('u')
+      .where('u.deletedAt IS NULL')
+      .andWhere('u.isBusiness = true');
+
+    if (params.verified !== undefined) {
+      qb.andWhere('u.businessVerified = :verified', { verified: params.verified });
+    }
+    if (params.city?.trim()) {
+      qb.andWhere('LOWER(u.businessCity) = :city', { city: params.city.trim().toLowerCase() });
+    }
+    if (params.category?.trim()) {
+      qb.andWhere('LOWER(u.businessCategory) = :category', {
+        category: params.category.trim().toLowerCase(),
+      });
+    }
+    if (params.search?.trim()) {
+      const q = `%${params.search.trim().toLowerCase()}%`;
+      qb.andWhere(
+        '(LOWER(COALESCE(u.businessName, \'\')) LIKE :q OR LOWER(u.fullName) LIKE :q OR LOWER(COALESCE(u.businessPhone, \'\')) LIKE :q OR LOWER(COALESCE(u.businessCity, \'\')) LIKE :q)',
+        { q },
+      );
+    }
+
+    const [users, total] = await qb
+      .orderBy('u.createdAt', 'DESC')
+      .skip(skip)
+      .take(maxLimit)
+      .getManyAndCount();
+
+    const businessIds = users.map((u) => u.id);
+    const [creds, refCodes, adCounts, campaignCounts, appointmentCounts] =
+      businessIds.length > 0
+        ? await Promise.all([
+            this.credentialsRepository.find({ where: { userId: In(businessIds) } }),
+            this.businessRefRepository.find({ where: { businessUserId: In(businessIds) } }),
+            this.adRepository
+              .createQueryBuilder('a')
+              .select('a.createdBy', 'businessUserId')
+              .addSelect('COUNT(*)', 'cnt')
+              .where('a.createdBy IN (:...ids)', { ids: businessIds })
+              .andWhere('a.status = :status', { status: AdStatus.ACTIVE })
+              .groupBy('a.createdBy')
+              .getRawMany<{ businessUserId: string; cnt: string }>(),
+            this.campaignRepository
+              .createQueryBuilder('c')
+              .select('c.userId', 'businessUserId')
+              .addSelect('COUNT(*)', 'cnt')
+              .where('c.userId IN (:...ids)', { ids: businessIds })
+              .groupBy('c.userId')
+              .getRawMany<{ businessUserId: string; cnt: string }>(),
+            this.appointmentRepository
+              .createQueryBuilder('ap')
+              .select('ap.businessUserId', 'businessUserId')
+              .addSelect('COUNT(*)', 'cnt')
+              .where('ap.businessUserId IN (:...ids)', { ids: businessIds })
+              .groupBy('ap.businessUserId')
+              .getRawMany<{ businessUserId: string; cnt: string }>(),
+          ])
+        : [[], [], [], [], []];
+
+    const emailMap = new Map(creds.map((c) => [c.userId, c.email]));
+    const refMap = new Map(refCodes.map((r) => [r.businessUserId, r]));
+    const adMap = new Map(adCounts.map((r) => [r.businessUserId, Number(r.cnt)]));
+    const campMap = new Map(campaignCounts.map((r) => [r.businessUserId, Number(r.cnt)]));
+    const apptMap = new Map(appointmentCounts.map((r) => [r.businessUserId, Number(r.cnt)]));
+
+    const [totalBusinesses, verifiedBusinesses, cityRows, categoryRows] = await Promise.all([
+      this.userRepository.count({ where: { deletedAt: IsNull(), isBusiness: true } }),
+      this.userRepository.count({
+        where: { deletedAt: IsNull(), isBusiness: true, businessVerified: true },
+      }),
+      this.userRepository
+        .createQueryBuilder('u')
+        .select('DISTINCT u.businessCity', 'city')
+        .where('u.deletedAt IS NULL AND u.isBusiness = true AND u.businessCity IS NOT NULL AND TRIM(u.businessCity) <> \'\'')
+        .orderBy('u.businessCity', 'ASC')
+        .getRawMany<{ city: string }>(),
+      this.userRepository
+        .createQueryBuilder('u')
+        .select('DISTINCT u.businessCategory', 'category')
+        .where('u.deletedAt IS NULL AND u.isBusiness = true AND u.businessCategory IS NOT NULL AND TRIM(u.businessCategory) <> \'\'')
+        .orderBy('u.businessCategory', 'ASC')
+        .getRawMany<{ category: string }>(),
+    ]);
+
+    return {
+      businesses: users.map((u) => {
+        const ref = refMap.get(u.id);
+        return {
+          id: u.id,
+          fullName: u.fullName,
+          email: emailMap.get(u.id) || '',
+          avatar: u.avatar,
+          businessName: u.businessName || u.fullName,
+          businessCategory: u.businessCategory || '',
+          businessPhone: u.businessPhone || '',
+          businessCity: u.businessCity || '',
+          businessAddress: u.businessAddress || '',
+          businessVerified: Boolean(u.businessVerified),
+          isPermanentlyBanned: Boolean(u.isPermanentlyBanned),
+          bannedUntil: u.bannedUntil,
+          referralCode: ref?.code || null,
+          verifiedReferrals: ref?.verifiedUserCount || 0,
+          activeAdsCount: adMap.get(u.id) || 0,
+          campaignsCount: campMap.get(u.id) || 0,
+          appointmentsCount: apptMap.get(u.id) || 0,
+          createdAt: u.createdAt,
+        };
+      }),
+      summary: {
+        totalBusinesses,
+        verifiedBusinesses,
+        pendingBusinesses: Math.max(0, totalBusinesses - verifiedBusinesses),
+        cities: cityRows.map((r) => r.city),
+        categories: categoryRows.map((r) => r.category),
+      },
+      pagination: {
+        page: safePage,
+        limit: maxLimit,
+        total,
+        hasMore: skip + users.length < total,
+      },
+    };
+  }
+
+  async setBusinessVerification(businessUserId: string, verified: boolean, adminId: string) {
+    if (!isValidId(businessUserId)) {
+      throw new BadRequestException('Geçersiz işletme ID.');
+    }
+    const user = await this.userRepository.findOne({
+      where: { id: businessUserId, deletedAt: IsNull(), isBusiness: true },
+    });
+    if (!user) {
+      throw new NotFoundException('İşletme hesabı bulunamadı.');
+    }
+
+    user.businessVerified = verified;
+    await this.userRepository.save(user);
+
+    await this.activityLogRepository.save(
+      this.activityLogRepository.create({
+        adminId,
+        activityType: ActivityType.BUSINESS_VERIFIED,
+        targetUserId: user.id,
+        description: `${user.businessName || user.fullName} işletme doğrulaması ${verified ? 'onaylandı' : 'kaldırıldı'}.`,
+        metadata: { verified },
+      }),
+    );
+
+    if (verified && this.notificationsService) {
+      this.notificationsService
+        .sendPushToUser(user.id, {
+          title: 'İşletme Hesabınız Onaylandı!',
+          body: `${user.businessName || user.fullName} işletmeniz doğrulandı. Artık tüm işletme özelliklerini kullanabilirsiniz.`,
+          data: { type: 'business_verified', screen: 'home' },
+        })
+        .catch(() => {});
+    }
+
+    return {
+      id: user.id,
+      businessVerified: user.businessVerified,
     };
   }
 }

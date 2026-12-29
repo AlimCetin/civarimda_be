@@ -169,5 +169,37 @@ export class AdminController {
   async sendAdminPush(@Body() dto: SendPushDto, @CurrentUser() admin: User) {
     return this.adminService.sendAdminPush(dto, admin);
   }
+
+  @Get('businesses')
+  @UseGuards(JwtAuthGuard, ModeratorGuard)
+  async getBusinesses(
+    @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number = 1,
+    @Query('limit', new DefaultValuePipe(20), ParseIntPipe) limit: number = 20,
+    @Query('search') search?: string,
+    @Query('verified') verified?: string,
+    @Query('city') city?: string,
+    @Query('category') category?: string,
+  ) {
+    const verifiedBool =
+      verified === 'true' ? true : verified === 'false' ? false : undefined;
+    return this.adminService.getBusinesses({
+      page,
+      limit,
+      search,
+      verified: verifiedBool,
+      city,
+      category,
+    });
+  }
+
+  @Post('businesses/:id/verify')
+  @UseGuards(JwtAuthGuard, ModeratorGuard)
+  async verifyBusiness(
+    @Param('id') id: string,
+    @Body() body: { verified?: boolean },
+    @CurrentUser() admin: User,
+  ) {
+    return this.adminService.setBusinessVerification(id, Boolean(body?.verified), admin.id);
+  }
 }
 
