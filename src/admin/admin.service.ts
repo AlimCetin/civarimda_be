@@ -1195,4 +1195,58 @@ export class AdminService {
 
     return { deleted: true, id: targetUserId };
   }
+
+  async getAdminMessagesHistory(page: number = 1, limit: number = 25) {
+    const safePage = Math.max(page, 1);
+    const maxLimit = Math.min(Math.max(limit, 1), 100);
+    const skip = (safePage - 1) * maxLimit;
+
+    const [logs, total] = await this.activityLogRepository.findAndCount({
+      where: { activityType: ActivityType.ADMIN_MESSAGE_SENT },
+      order: { createdAt: 'DESC' },
+      skip,
+      take: maxLimit,
+    });
+
+    const userIds = Array.from(
+      new Set(logs.flatMap((l) => [l.adminId, l.targetUserId].filter(Boolean) as string[])),
+    );
+    const users =
+      userIds.length > 0
+        ? await this.userRepository.find({
+            where: { id: In(userIds) },
+            select: ['id', 'fullName', 'avatar', 'isBusiness', 'businessName'],
+          })
+        : [];
+    const userMap = new Map(users.map((u) => [u.id, u]));
+
+    return {
+      messages: logs.map((l) => {
+        const target = l.targetUserId ? userMap.get(l.targetUserId) : null;
+        const sender = userMap.get(l.adminId);
+        return {
+          id: l.id,
+          title: (l.metadata?.title as string) || 'Civarımda Yönetim Mesajı',
+          message: (l.metadata?.message as string) || l.description,
+          targetUser: target
+            ? {
+                id: target.id,
+                fullName: target.fullName,
+                isBusiness: Boolean(target.isBusiness),
+                businessName: target.businessName || null,
+              }
+            : null,
+          senderAdmin: sender ? { id: sender.id, fullName: sender.fullName } : null,
+          createdAt: l.createdAt,
+        };
+      }),
+      total,
+      pagination: {
+        page: safePage,
+        limit: maxLimit,
+        total,
+        hasMore: skip + logs.length < total,
+      },
+    };
+  }
 }

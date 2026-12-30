@@ -221,5 +221,14 @@ export class AdminController {
   ) {
     return this.adminService.deleteUser(id, admin, body?.reason);
   }
+
+  @Get('messages/history')
+  @UseGuards(JwtAuthGuard, ModeratorGuard)
+  async getAdminMessagesHistory(
+    @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number = 1,
+    @Query('limit', new DefaultValuePipe(25), ParseIntPipe) limit: number = 25,
+  ) {
+    return this.adminService.getAdminMessagesHistory(page, limit);
+  }
 }
 
