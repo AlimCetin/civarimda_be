@@ -16,9 +16,16 @@ import {
 } from '../entities/regional-news.entity';
 import { NewsSource } from '../entities/news-source.entity';
 import { RedisService } from '../common/redis/redis.service';
-import { isSafePublicFeedUrl, parseRssOrAtomXml } from './rss-parser.util';
+import {
+  isSafePublicFeedUrl,
+  isTelegramChannelUrl,
+  isYouTubeChannelUrl,
+  normalizeTelegramChannelUrl,
+  parseRssOrAtomXml,
+  parseTelegramChannelHtml,
+} from './rss-parser.util';
 
-const DEFAULT_SCRAPE_CITIES = ['İstanbul', 'Ankara', 'İzmir', 'Bursa', 'Antalya'];
+const DEFAULT_SCRAPE_CITIES = ['Tosya', 'Kastamonu', 'İstanbul', 'Ankara', 'İzmir', 'Bursa', 'Antalya'];
 const AUTO_NEWS_RETENTION_DAYS = 7;
 
 @Injectable()
@@ -132,6 +139,23 @@ export class NewsScraperService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private async resolveYouTubeFeedUrl(channelUrl: string): Promise<string> {
+    const channelMatch = channelUrl.match(/youtube\.com\/channel\/(UC[a-zA-Z0-9_-]+)/i);
+    if (channelMatch) {
+      return `https://www.youtube.com/feeds/videos.xml?channel_id=${channelMatch[1]}`;
+    }
+
+    const html = await this.fetchXml(channelUrl);
+    const idMatch =
+      html.match(/"externalId"\s*:\s*"(UC[a-zA-Z0-9_-]+)"/i) ||
+      html.match(/itemprop="identifier"\s+content="(UC[a-zA-Z0-9_-]+)"/i) ||
+      html.match(/channel_id=(UC[a-zA-Z0-9_-]+)/i);
+    if (!idMatch) {
+      throw new BadRequestException('YouTube kanal ID değeri çözümlenemedi.');
+    }
+    return `https://www.youtube.com/feeds/videos.xml?channel_id=${idMatch[1]}`;
+  }
+
   async scrapeFeed(params: {
     feedUrl: string;
     sourceName: string;
@@ -140,8 +164,21 @@ export class NewsScraperService implements OnModuleInit, OnModuleDestroy {
     category: NewsCategory;
     maxItems?: number;
   }): Promise<{ inserted: number; skipped: number }> {
-    const xml = await this.fetchXml(params.feedUrl);
-    const parsedItems = parseRssOrAtomXml(xml, params.sourceName).slice(0, params.maxItems || 10);
+    let parsedItems;
+    if (isTelegramChannelUrl(params.feedUrl)) {
+      const tgUrl = normalizeTelegramChannelUrl(params.feedUrl);
+      const html = await this.fetchXml(tgUrl);
+      parsedItems = parseTelegramChannelHtml(html, params.sourceName).slice(
+        0,
+        params.maxItems || 10,
+      );
+    } else {
+      const resolvedFeedUrl = isYouTubeChannelUrl(params.feedUrl)
+        ? await this.resolveYouTubeFeedUrl(params.feedUrl)
+        : params.feedUrl;
+      const xml = await this.fetchXml(resolvedFeedUrl);
+      parsedItems = parseRssOrAtomXml(xml, params.sourceName).slice(0, params.maxItems || 10);
+    }
 
     let inserted = 0;
     let skipped = 0;

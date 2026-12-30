@@ -1,5 +1,12 @@
 import { validateConfessionContent } from './confession-content-filter.util';
-import { isSafePublicFeedUrl, parseRssOrAtomXml } from '../news/rss-parser.util';
+import {
+  isSafePublicFeedUrl,
+  isTelegramChannelUrl,
+  isYouTubeChannelUrl,
+  normalizeTelegramChannelUrl,
+  parseRssOrAtomXml,
+  parseTelegramChannelHtml,
+} from '../news/rss-parser.util';
 import { ReferralsService } from '../referrals/referrals.service';
 import { buildBrandedQrSvg } from '../referrals/branded-qr.util';
 import { ReferralAttributionStatus } from '../entities/referral-attribution.entity';
@@ -68,6 +75,32 @@ describe('Faz 3: Confessions Filter, RSS Scraper & QR Referral Milestone Engine'
       expect(items[0].summary).toBe('Yeni ek seferler yarın başlıyor.');
       expect(items[0].summary).not.toContain('script');
       expect(items[0].sourceName).toBe('Yerel Ajans');
+    });
+
+    it('normalizes YouTube & public Telegram channel URLs and parses Telegram HTML posts', () => {
+      expect(isTelegramChannelUrl('https://t.me/tosyaliabice')).toBe(true);
+      expect(normalizeTelegramChannelUrl('https://t.me/tosyaliabice')).toBe(
+        'https://t.me/s/tosyaliabice',
+      );
+      expect(isYouTubeChannelUrl('https://www.youtube.com/@tosyaliabice')).toBe(true);
+      expect(
+        isYouTubeChannelUrl('https://www.youtube.com/feeds/videos.xml?channel_id=UC12345'),
+      ).toBe(false);
+
+      const tgHtml = `
+        <div class="tgme_widget_message_wrap js-widget_message_wrap">
+          <div class="tgme_widget_message" data-post="tosyaliabice/42">
+            <a class="tgme_widget_message_photo_wrap" style="background-image:url('https://cdn4.telesco.pe/file/photo.jpg')"></a>
+            <div class="tgme_widget_message_text">Tosya Dipsizgöl yolu ulaşıma açıldı. Hafta sonu ziyaret edebilirsiniz!</div>
+            <time datetime="2026-12-30T10:00:00+00:00"></time>
+          </div>
+        </div>
+      `;
+      const tgItems = parseTelegramChannelHtml(tgHtml, 'Tosyalı Abice');
+      expect(tgItems).toHaveLength(1);
+      expect(tgItems[0].link).toBe('https://t.me/tosyaliabice/42');
+      expect(tgItems[0].sourceName).toBe('Tosyalı Abice');
+      expect(tgItems[0].imageUrl).toBe('https://cdn4.telesco.pe/file/photo.jpg');
     });
   });
 

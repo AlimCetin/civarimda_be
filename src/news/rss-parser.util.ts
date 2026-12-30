@@ -92,7 +92,8 @@ export function parseRssOrAtomXml(xml: string, fallbackSourceName: string): Pars
     const rawDesc =
       extractTag(block, 'description') ||
       extractTag(block, 'summary') ||
-      extractTag(block, 'content');
+      extractTag(block, 'content') ||
+      extractTag(block, 'media:description');
     const summary = stripHtml(rawDesc).slice(0, 480);
 
     const guid = stripHtml(extractTag(block, 'guid') || extractTag(block, 'id')) || link;
@@ -119,6 +120,91 @@ export function parseRssOrAtomXml(xml: string, fallbackSourceName: string): Pars
       guid,
       sourceName,
       imageUrl: imageUrl && /^https?:\/\//i.test(imageUrl) ? imageUrl.slice(0, 490) : null,
+      publishedAt,
+    });
+  }
+
+  return items;
+}
+
+export function isTelegramChannelUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase();
+    return host === 't.me' || host === 'www.t.me' || host === 'telegram.me';
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeTelegramChannelUrl(rawUrl: string): string {
+  const parsed = new URL(rawUrl.trim());
+  const parts = parsed.pathname.split('/').filter(Boolean);
+  const channel = parts[0] === 's' ? parts[1] : parts[0];
+  if (!channel) {
+    return rawUrl.trim();
+  }
+  return `https://t.me/s/${channel}`;
+}
+
+export function isYouTubeChannelUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase();
+    return (
+      (host === 'youtube.com' || host === 'www.youtube.com' || host === 'm.youtube.com') &&
+      !parsed.pathname.startsWith('/feeds/videos.xml')
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Herkese açık Telegram kanalı (`t.me/s/<kanal>`) HTML çıktısını XSS-güvenli biçimde ayrıştırır.
+ */
+export function parseTelegramChannelHtml(
+  html: string,
+  fallbackSourceName: string,
+): ParsedFeedItem[] {
+  const items: ParsedFeedItem[] = [];
+  if (!html || typeof html !== 'string') return items;
+
+  const blocks = html.split('<div class="tgme_widget_message_wrap').slice(1);
+  for (const block of blocks.slice(-20).reverse()) {
+    const postMatch = block.match(/data-post="([^"]+)"/i);
+    if (!postMatch) continue;
+    const dataPost = postMatch[1].trim();
+    const link = `https://t.me/${dataPost}`;
+
+    const textMatch = block.match(
+      /<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/i,
+    );
+    const cleanedText = textMatch ? stripHtml(textMatch[1]) : '';
+    if (!cleanedText || cleanedText.length < 10) continue;
+
+    const firstLine = cleanedText.split(/(?<=[.!?])\s+|\n/)[0] || cleanedText;
+    const title = firstLine.slice(0, 140).trim();
+    const summary = cleanedText.slice(0, 480).trim();
+
+    const dateMatch = block.match(/<time[^>]*datetime="([^"]+)"/i);
+    const parsedDate = dateMatch ? new Date(dateMatch[1]) : null;
+    const publishedAt =
+      parsedDate && !Number.isNaN(parsedDate.getTime()) ? parsedDate : new Date();
+
+    const photoMatch = block.match(
+      /tgme_widget_message_photo_wrap[^>]*style="[^"]*background-image:url\('([^']+)'\)/i,
+    );
+    const imageUrl =
+      photoMatch && /^https?:\/\//i.test(photoMatch[1]) ? photoMatch[1] : null;
+
+    items.push({
+      title,
+      link,
+      summary,
+      guid: link,
+      sourceName: fallbackSourceName.slice(0, 140),
+      imageUrl,
       publishedAt,
     });
   }
