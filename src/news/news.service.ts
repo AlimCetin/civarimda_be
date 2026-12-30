@@ -61,11 +61,25 @@ export class NewsService {
           cleanCity: `%${cleanCity}%`,
         },
       );
+      qb.addSelect(
+        'CASE WHEN n.scope <> :nationalScope AND (n.city ILIKE :city OR n.city ILIKE :cleanCity) THEN 0 ELSE 1 END',
+        'city_priority',
+      );
+      qb.orderBy('city_priority', 'ASC')
+        .addOrderBy('n.isPinned', 'DESC')
+        .addOrderBy('n.createdAt', 'DESC');
+    } else {
+      qb.addSelect(
+        'CASE WHEN n.scope = :regionalScope THEN 0 ELSE 1 END',
+        'scope_priority',
+      );
+      qb.setParameter('regionalScope', NewsScope.REGIONAL)
+        .orderBy('scope_priority', 'ASC')
+        .addOrderBy('n.isPinned', 'DESC')
+        .addOrderBy('n.createdAt', 'DESC');
     }
 
     const [items, total] = await qb
-      .orderBy('n.isPinned', 'DESC')
-      .addOrderBy('n.createdAt', 'DESC')
       .skip(skip)
       .take(safeLimit)
       .getManyAndCount();
