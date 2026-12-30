@@ -5,6 +5,7 @@ import {
   HttpStatus,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
@@ -13,6 +14,8 @@ import * as crypto from 'crypto';
 import { Confession, ConfessionStatus } from '../entities/confession.entity';
 import { ConfessionComment } from '../entities/confession-comment.entity';
 import { User } from '../entities/user.entity';
+import { SecurityAuditLog, SecurityEventType } from '../entities/security-audit-log.entity';
+import { ActivityLog, ActivityType } from '../entities/activity-log.entity';
 import {
   Report,
   ReportPriority,
@@ -38,7 +41,93 @@ export class ConfessionsService {
     @InjectRepository(Report) private readonly reportRepo: Repository<Report>,
     private readonly configService: ConfigService,
     private readonly dataSource: DataSource,
+    @Optional() @InjectRepository(SecurityAuditLog) private readonly securityLogRepo?: Repository<SecurityAuditLog>,
+    @Optional() @InjectRepository(ActivityLog) private readonly activityLogRepo?: Repository<ActivityLog>,
   ) {}
+
+  private async assertConfessionNotLocked(userId: string): Promise<void> {
+    const user = await this.userRepo.findOne({
+      where: { id: userId, deletedAt: IsNull() },
+      select: ['id', 'confessionLockedUntil', 'confessionStrikeCount'],
+    });
+    if (!user?.confessionLockedUntil) return;
+
+    const now = new Date();
+    const lockedUntil = new Date(user.confessionLockedUntil);
+    if (lockedUntil > now) {
+      const remainingMinutes = Math.max(1, Math.ceil((lockedUntil.getTime() - now.getTime()) / 60000));
+      const remainingText =
+        remainingMinutes >= 60
+          ? `${Math.ceil(remainingMinutes / 60)} saat`
+          : `${remainingMinutes} dakika`;
+      throw new ForbiddenException(
+        `Küfür/hakaret ihlali nedeniyle itiraf paylaşımınız ${remainingText} süreyle geçici olarak kapatılmıştır.`,
+      );
+    }
+  }
+
+  private async handleContentViolation(
+    userId: string,
+    filterCheck: { valid: boolean; reason?: string; violationType?: string },
+  ): Promise<never> {
+    if (filterCheck.violationType !== 'profanity') {
+      throw new BadRequestException(filterCheck.reason);
+    }
+
+    const user = await this.userRepo.findOne({
+      where: { id: userId, deletedAt: IsNull() },
+    });
+    if (!user) {
+      throw new BadRequestException(filterCheck.reason);
+    }
+
+    const nextStrike = (user.confessionStrikeCount || 0) + 1;
+    user.confessionStrikeCount = nextStrike;
+
+    if (nextStrike === 1) {
+      await this.userRepo.save(user);
+      await this.securityLogRepo
+        ?.save(
+          this.securityLogRepo.create({
+            eventType: SecurityEventType.LOGIN_FAILED,
+            userId,
+            reason: 'İtiraf küfür/hakaret uyarısı (1/2)',
+            attemptCount: nextStrike,
+            metadata: { module: 'confessions', action: 'warning' },
+          }),
+        )
+        .catch(() => {});
+      throw new BadRequestException(
+        'Uyarı (1/2): İtirafınızda küfür/hakaret tespit edildi. Tekrarında itiraf paylaşımınız 24 saat süreyle kapatılacaktır.',
+      );
+    }
+
+    const lockHours = nextStrike === 2 ? 24 : nextStrike === 3 ? 72 : 168;
+    const lockedUntil = new Date(Date.now() + lockHours * 60 * 60 * 1000);
+    user.confessionLockedUntil = lockedUntil;
+    await this.userRepo.save(user);
+
+    await this.securityLogRepo
+      ?.save(
+        this.securityLogRepo.create({
+          eventType: SecurityEventType.ACCOUNT_LOCKED,
+          userId,
+          reason: `Tekrarlayan küfür/hakaret nedeniyle itiraf ${lockHours} saat kapatıldı`,
+          attemptCount: nextStrike,
+          metadata: {
+            module: 'confessions',
+            action: 'confession_locked',
+            lockHours,
+            lockedUntil: lockedUntil.toISOString(),
+          },
+        }),
+      )
+      .catch(() => {});
+
+    throw new ForbiddenException(
+      `Tekrarlayan küfür/hakaret ihlali nedeniyle itiraf paylaşımınız ${lockHours} saat süreyle kapatılmıştır.`,
+    );
+  }
 
   private hashAuthor(userId: string): string {
     const secret = this.configService.get<string>('JWT_SECRET', 'civarimda-anon-salt');
@@ -191,9 +280,11 @@ export class ConfessionsService {
   }
 
   async create(userId: string, dto: CreateConfessionDto) {
+    await this.assertConfessionNotLocked(userId);
+
     const filterCheck = validateConfessionContent(dto.text);
     if (!filterCheck.valid) {
-      throw new BadRequestException(filterCheck.reason);
+      await this.handleContentViolation(userId, filterCheck);
     }
 
     // Günlük limit kontrolü (son 24 saatte en fazla 3 itiraf)
@@ -290,10 +381,12 @@ export class ConfessionsService {
 
   async addComment(id: string, userId: string, text: string) {
     if (!isValidId(id)) throw new BadRequestException('Geçersiz itiraf kimliği.');
+    await this.assertConfessionNotLocked(userId);
+
     const filterCheck = validateConfessionContent(`${text} ..........`);
     // Yorumlar için PII ve küfür denetimi (min 2 karakter kuralı DTO'da)
     if (!filterCheck.valid && !filterCheck.reason?.includes('en az 10')) {
-      throw new BadRequestException(filterCheck.reason);
+      await this.handleContentViolation(userId, filterCheck);
     }
 
     const confession = await this.confessionRepo.findOne({
@@ -469,18 +562,72 @@ export class ConfessionsService {
       .take(safeLimit)
       .getManyAndCount();
 
+    const authorIds = Array.from(new Set(items.map((c) => c.userId).filter(Boolean)));
+    const authors =
+      authorIds.length > 0
+        ? await this.userRepo.find({
+            where: { id: In(authorIds) },
+            select: [
+              'id',
+              'fullName',
+              'isPermanentlyBanned',
+              'bannedUntil',
+              'confessionStrikeCount',
+              'confessionLockedUntil',
+            ],
+          })
+        : [];
+    const authorMap = new Map(authors.map((a) => [a.id, a]));
+
+    const violators = await this.userRepo
+      .createQueryBuilder('u')
+      .select([
+        'u.id',
+        'u.fullName',
+        'u.isPermanentlyBanned',
+        'u.bannedUntil',
+        'u.confessionStrikeCount',
+        'u.confessionLockedUntil',
+      ])
+      .where('u.deletedAt IS NULL')
+      .andWhere('(u.confessionStrikeCount > 0 OR u.confessionLockedUntil IS NOT NULL)')
+      .orderBy('u.confessionStrikeCount', 'DESC')
+      .take(30)
+      .getMany();
+
     return {
-      items: items.map((c) => ({
-        id: c.id,
-        text: c.text,
-        city: c.city,
-        authorHash: c.authorHash,
-        likeCount: c.likes?.length || 0,
-        commentCount: c.commentCount || 0,
-        reportCount: c.reportCount || 0,
-        status: c.status,
-        isHidden: c.isHidden,
-        createdAt: c.createdAt,
+      items: items.map((c) => {
+        const author = authorMap.get(c.userId);
+        return {
+          id: c.id,
+          text: c.text,
+          city: c.city,
+          authorHash: c.authorHash,
+          author: author
+            ? {
+                id: author.id,
+                fullName: author.fullName,
+                isPermanentlyBanned: Boolean(author.isPermanentlyBanned),
+                bannedUntil: author.bannedUntil,
+                confessionStrikeCount: author.confessionStrikeCount || 0,
+                confessionLockedUntil: author.confessionLockedUntil,
+              }
+            : null,
+          likeCount: c.likes?.length || 0,
+          commentCount: c.commentCount || 0,
+          reportCount: c.reportCount || 0,
+          status: c.status,
+          isHidden: c.isHidden,
+          createdAt: c.createdAt,
+        };
+      }),
+      violators: violators.map((v) => ({
+        id: v.id,
+        fullName: v.fullName,
+        isPermanentlyBanned: Boolean(v.isPermanentlyBanned),
+        bannedUntil: v.bannedUntil,
+        confessionStrikeCount: v.confessionStrikeCount || 0,
+        confessionLockedUntil: v.confessionLockedUntil,
       })),
       total,
       pagination: {
@@ -489,6 +636,83 @@ export class ConfessionsService {
         total,
         hasMore: skip + items.length < total,
       },
+    };
+  }
+
+  async moderateAuthorAdmin(params: {
+    confessionId?: string;
+    targetUserId?: string;
+    action: 'confession_lock' | 'confession_unlock' | 'account_ban' | 'account_unban';
+    durationHours?: number;
+    reason?: string;
+    adminId: string;
+  }) {
+    let userId = params.targetUserId;
+    if (!userId && params.confessionId) {
+      if (!isValidId(params.confessionId)) {
+        throw new BadRequestException('Geçersiz itiraf kimliği.');
+      }
+      const confession = await this.confessionRepo.findOne({
+        where: { id: params.confessionId },
+        select: ['id', 'userId'],
+      });
+      if (!confession) {
+        throw new NotFoundException('İtiraf bulunamadı.');
+      }
+      userId = confession.userId;
+    }
+
+    if (!userId || !isValidId(userId)) {
+      throw new BadRequestException('Geçersiz kullanıcı kimliği.');
+    }
+
+    const user = await this.userRepo.findOne({
+      where: { id: userId, deletedAt: IsNull() },
+    });
+    if (!user) {
+      throw new NotFoundException('Kullanıcı bulunamadı.');
+    }
+
+    const hours = Math.max(1, Math.min(Number(params.durationHours || 24), 24 * 365));
+    const reason = params.reason?.trim() || 'İtiraf moderasyonu';
+
+    if (params.action === 'confession_lock') {
+      user.confessionLockedUntil = new Date(Date.now() + hours * 60 * 60 * 1000);
+    } else if (params.action === 'confession_unlock') {
+      user.confessionLockedUntil = null;
+      user.confessionStrikeCount = 0;
+    } else if (params.action === 'account_ban') {
+      user.isPermanentlyBanned = true;
+    } else if (params.action === 'account_unban') {
+      user.isPermanentlyBanned = false;
+      user.bannedUntil = null;
+    }
+
+    await this.userRepo.save(user);
+
+    await this.activityLogRepo
+      ?.save(
+        this.activityLogRepo.create({
+          adminId: params.adminId,
+          activityType:
+            params.action === 'account_ban'
+              ? ActivityType.USER_BANNED
+              : params.action === 'account_unban'
+                ? ActivityType.USER_UNBANNED
+                : ActivityType.USER_WARNED,
+          targetUserId: user.id,
+          description: `${user.fullName} için itiraf moderasyon işlemi (${params.action}): ${reason}`,
+          metadata: { action: params.action, durationHours: hours, reason },
+        }),
+      )
+      .catch(() => {});
+
+    return {
+      success: true,
+      userId: user.id,
+      confessionStrikeCount: user.confessionStrikeCount || 0,
+      confessionLockedUntil: user.confessionLockedUntil,
+      isPermanentlyBanned: Boolean(user.isPermanentlyBanned),
     };
   }
 

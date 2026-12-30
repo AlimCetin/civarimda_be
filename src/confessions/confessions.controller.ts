@@ -64,6 +64,48 @@ export class ConfessionsController {
     return this.confessionsService.updateStatusAdmin(id, dto.status);
   }
 
+  @Post('admin/:id/moderate-author')
+  @UseGuards(ModeratorGuard)
+  async moderateConfessionAuthor(
+    @Param('id') id: string,
+    @Body()
+    body: {
+      action: 'confession_lock' | 'confession_unlock' | 'account_ban' | 'account_unban';
+      durationHours?: number;
+      reason?: string;
+    },
+    @CurrentUser() admin: User,
+  ) {
+    return this.confessionsService.moderateAuthorAdmin({
+      confessionId: id,
+      action: body.action,
+      durationHours: body.durationHours,
+      reason: body.reason,
+      adminId: admin.id,
+    });
+  }
+
+  @Post('admin/users/:userId/moderate')
+  @UseGuards(ModeratorGuard)
+  async moderateUserConfessionAccess(
+    @Param('userId') userId: string,
+    @Body()
+    body: {
+      action: 'confession_lock' | 'confession_unlock' | 'account_ban' | 'account_unban';
+      durationHours?: number;
+      reason?: string;
+    },
+    @CurrentUser() admin: User,
+  ) {
+    return this.confessionsService.moderateAuthorAdmin({
+      targetUserId: userId,
+      action: body.action,
+      durationHours: body.durationHours,
+      reason: body.reason,
+      adminId: admin.id,
+    });
+  }
+
   @Get()
   async findAll(
     @CurrentUser() user: User,

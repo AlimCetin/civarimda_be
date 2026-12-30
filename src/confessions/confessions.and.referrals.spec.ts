@@ -1,4 +1,6 @@
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { validateConfessionContent } from './confession-content-filter.util';
+import { ConfessionsService } from './confessions.service';
 import {
   isSafePublicFeedUrl,
   isTelegramChannelUrl,
@@ -222,6 +224,58 @@ describe('Faz 3: Confessions Filter, RSS Scraper & QR Referral Milestone Engine'
       expect(svg).toContain('rx="0"');
       expect(svg).toContain('>Civarımda</text>');
       expect(svg).not.toContain('stroke=');
+    });
+  });
+
+  describe('Confession Profanity Strike & Temporary Lockout', () => {
+    it('detects obfuscated profanity like s*ktir and a.m.k', () => {
+      const r1 = validateConfessionContent('Bu ne biçim iş s*k.t.i.r git buradan');
+      expect(r1.valid).toBe(false);
+      expect(r1.violationType).toBe('profanity');
+
+      const r2 = validateConfessionContent('Yeter artık 1b.n.e insanlar dolu');
+      expect(r2.valid).toBe(false);
+      expect(r2.violationType).toBe('profanity');
+    });
+
+    it('warns on 1st profanity attempt and locks confession posting on 2nd attempt', async () => {
+      const userRecord: any = {
+        id: 'user-profane-1',
+        confessionStrikeCount: 0,
+        confessionLockedUntil: null,
+      };
+      const userRepo: any = {
+        findOne: jest.fn(async () => userRecord),
+        save: jest.fn(async (u: any) => Object.assign(userRecord, u)),
+      };
+
+      const service = new ConfessionsService(
+        { count: jest.fn(async () => 0) } as any,
+        {} as any,
+        userRepo,
+        {} as any,
+        { get: jest.fn(() => 'secret') } as any,
+        {} as any,
+      );
+
+      // 1. ihlal -> Uyarı (1/2)
+      await expect(
+        service.create('user-profane-1', { text: 'Buraya küfürlü siktir yazıyorum deneme', city: 'Tosya' }),
+      ).rejects.toThrow(BadRequestException);
+      expect(userRecord.confessionStrikeCount).toBe(1);
+      expect(userRecord.confessionLockedUntil).toBeNull();
+
+      // 2. ihlal -> 24 saat geçici kapatma (ForbiddenException)
+      await expect(
+        service.create('user-profane-1', { text: 'Tekrar küfürlü orospu yazıyorum deneme', city: 'Tosya' }),
+      ).rejects.toThrow(ForbiddenException);
+      expect(userRecord.confessionStrikeCount).toBe(2);
+      expect(userRecord.confessionLockedUntil).toBeInstanceOf(Date);
+
+      // Kilitliyken temiz itiraf bile engellenmeli
+      await expect(
+        service.create('user-profane-1', { text: 'Tosya Dipsizgöl çok güzel bir yerdir', city: 'Tosya' }),
+      ).rejects.toThrow(ForbiddenException);
     });
   });
 });

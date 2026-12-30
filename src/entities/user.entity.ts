@@ -79,6 +79,12 @@ export class User {
   @Column({ type: 'int', default: 0 })
   warningCount: number;
 
+  @Column({ type: 'int', default: 0 })
+  confessionStrikeCount: number;
+
+  @Column({ type: 'timestamp with time zone', nullable: true, default: null })
+  confessionLockedUntil: Date | null;
+
   @Column({ type: 'timestamp with time zone', nullable: true, default: null })
   bannedUntil: Date | null;
 
